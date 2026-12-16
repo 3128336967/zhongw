@@ -1,0 +1,661 @@
+#include <linux/module.h>
+#include <linux/kernel.h>
+#include <linux/kprobes.h>
+#include <linux/percpu.h>
+#include <linux/atomic.h>
+#include <linux/sched.h>
+#include <linux/capability.h>
+#include <linux/uidgid.h>
+#include <linux/ptrace.h>
+#include <linux/ktime.h>
+#include <linux/string.h>
+#include <linux/slab.h>
+#include <linux/mutex.h>
+#include <linux/version.h>
+#include <generated/uapi/linux/version.h>
+#include "compat.h"
+#include "comm.h"
+#include "memory.h"
+#include "sym.h"
+#include "qm_hmac.h"
+#include "hookch.h"
+#include "rthook.h"
+
+#define PFX "[QM-hook] "
+
+static int (*g_raw_printk)(const char *fmt, ...);
+
+static void hook_log(const char *fmt, ...)
+{
+	char buf[192];
+	va_list ap;
+	int n;
+
+	if (!g_raw_printk) {
+		unsigned long a = QM_kallsyms_lookup_name("printk");
+
+		if (!a)
+			a = QM_kallsyms_lookup_name("_printk");
+		g_raw_printk = (int (*)(const char *, ...))a;
+	}
+	if (!g_raw_printk)
+		return;
+	va_start(ap, fmt);
+	n = vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	if (n > 0)
+		g_raw_printk("%s", buf);
+}
+
+static unsigned int g_chan_seen;
+static unsigned int g_chan_hit;
+static unsigned int g_chan_bad;
+static unsigned int g_chan_probe_seen;   /* 权限判定之前就命中探测 fd 的次数 */
+static unsigned int g_chan_last_fd;      /* 最后一次进入 hook 时的 fd */
+module_param_named(chan_probe_seen, g_chan_probe_seen, uint, 0444);
+module_param_named(chan_last_fd, g_chan_last_fd, uint, 0444);
+MODULE_PARM_DESC(chan_probe_seen, "只读: 进入 hook 且 fd==0x69F 的次数(权限判定前)");
+MODULE_PARM_DESC(chan_last_fd, "只读: 最近一次进入 hook 的 fd");
+module_param_named(chan_seen, g_chan_seen, uint, 0444);
+module_param_named(chan_hit, g_chan_hit, uint, 0444);
+module_param_named(chan_bad, g_chan_bad, uint, 0444);
+MODULE_PARM_DESC(chan_seen, "只读: hook 进入次数");
+MODULE_PARM_DESC(chan_hit, "只读: 放行到 dispatch 次数");
+MODULE_PARM_DESC(chan_bad, "只读: 被拒绝次数");
+
+#ifndef QM_BUILD_STAMP
+#define QM_BUILD_STAMP "dev"
+#endif
+static char g_chan_build[40] = QM_BUILD_STAMP;
+module_param_string(chan_build, g_chan_build, sizeof(g_chan_build), 0444);
+MODULE_PARM_DESC(chan_build, "只读: 构建时间戳，用于确认刷的是哪一版");
+
+static char g_chan_stage[48] = "boot";
+module_param_string(chan_stage, g_chan_stage, sizeof(g_chan_stage), 0444);
+MODULE_PARM_DESC(chan_stage, "只读: 初始化阶段标记");
+
+static char g_chan_engine[32] = "init";
+module_param_string(chan_engine, g_chan_engine, sizeof(g_chan_engine), 0444);
+MODULE_PARM_DESC(chan_engine, "只读: 当前通道引擎 inline / kretprobe / off");
+
+/*
+ * 默认 1：默认 0 时 QM_hook_install() 直接返回，一个 hook 都不装，
+ * 用户态 probe 必然失败（“加载了但连不上”）。要隔离崩溃时显式给 chan_install=0。
+ */
+static int chan_install = 1;
+module_param_named(chan_install, chan_install, int, 0444);
+MODULE_PARM_DESC(chan_install, "0=不安装任何 hook 1=安装通道(默认)");
+
+static int hook_engine = 4;
+module_param(hook_engine, int, 0644);
+MODULE_PARM_DESC(hook_engine,
+	"3=改写 sys_call_table(默认,最彻底) 1=仅kretprobe 2=仅内联 0=表->内联->kprobe");
+
+static int hook_kprobe_fb = 1;
+module_param(hook_kprobe_fb, int, 0644);
+MODULE_PARM_DESC(hook_kprobe_fb,
+	"1=内联失败自动回退 kretprobe(默认, 保证能连; 会有掉帧) 0=不回退");
+
+static int chan_strict;
+module_param(chan_strict, int, 0644);
+MODULE_PARM_DESC(chan_strict, "1=只接受带 MAC 的帧(推荐) 0=兼容直呼");
+
+static bool g_on;
+static bool g_inline;
+static const char *g_engine = "off";
+static atomic64_t g_hits = ATOMIC64_INIT(0);
+static atomic64_t g_reqs = ATOMIC64_INIT(0);
+static atomic64_t g_bad = ATOMIC64_INIT(0);
+static u8  g_chan_key[32];
+static bool g_chan_key_ok;
+static unsigned long g_target;
+static unsigned long g_saved[4];
+
+/*
+ * 通道 MAC 密钥由固定的握手标签派生：QM.ko 与用户态
+ * （user/QM-对接头文件.h）用同一套算法，双方能得到同一把密钥。
+ * 通道 MAC 只用于防伪造/防重放。
+ */
+static void chan_key_build(void)
+{
+	static const char tag[] = "QM-CHAN-V1";
+	unsigned int tl = sizeof(tag) - 1;
+
+	qm_hmac_sha256((const qm_u8 *)tag, tl, (const qm_u8 *)tag, tl,
+		       g_chan_key);
+	g_chan_key_ok = true;
+}
+
+void QM_hook_stage(const char *s)
+{
+	strscpy(g_chan_stage, s, sizeof(g_chan_stage));
+}
+
+void QM_hook_chan_key(const u8 **key, unsigned int *len)
+{
+	if (key) *key = g_chan_key_ok ? g_chan_key : NULL;
+	if (len) *len = g_chan_key_ok ? sizeof(g_chan_key) : 0;
+}
+
+struct chan_slot {
+	u32 tgid;
+	u32 last_seq;
+	u64 stamp;
+};
+
+static struct chan_slot g_chan[16];
+static DEFINE_SPINLOCK(g_chan_lock);
+
+static bool chan_replay_ok(u32 tgid, u32 seq)
+{
+	unsigned long flags;
+	int i, victim = 0;
+	bool ok = false;
+
+	spin_lock_irqsave(&g_chan_lock, flags);
+	for (i = 0; i < ARRAY_SIZE(g_chan); i++) {
+		if (g_chan[i].tgid == tgid) {
+			if (seq > g_chan[i].last_seq && seq - g_chan[i].last_seq < 4096) {
+				g_chan[i].last_seq = seq;
+				g_chan[i].stamp = jiffies;
+				ok = true;
+			}
+			goto out;
+		}
+		if (g_chan[i].stamp < g_chan[victim].stamp)
+			victim = i;
+	}
+	g_chan[victim].tgid = tgid;
+	g_chan[victim].last_seq = seq;
+	g_chan[victim].stamp = jiffies;
+	ok = true;
+out:
+	spin_unlock_irqrestore(&g_chan_lock, flags);
+	return ok;
+}
+
+static long chan_call(u32 op, unsigned long arg)
+{
+	atomic64_inc(&g_hits);
+
+	if (op == QM_HOOK_PROBE_OP)
+		return (long)QM_CHAN_PROBE_OK;
+
+	atomic64_inc(&g_reqs);
+	return QM_dispatch_ioctl(op, arg);
+}
+
+static __maybe_unused long chan_frame(unsigned long uptr)
+{
+	struct QM_chan_frame f;
+	u8 calc[32];
+
+	if (!uptr)
+		return -EINVAL;
+	if (copy_from_user(&f, (void __user *)uptr, sizeof(f)))
+		return -EFAULT;
+	if (f.magic != QM_CHAN_MAGIC || f.ver != QM_CHAN_VER)
+		goto bad;
+
+	if (!g_chan_key_ok)
+		goto bad;
+	qm_hmac_sha256(g_chan_key, sizeof(g_chan_key), (const qm_u8 *)&f,
+		       QM_CHAN_FRAME_LEN - QM_CHAN_MAC_LEN, calc);
+	if (memcmp(calc, f.mac, QM_CHAN_MAC_LEN))
+		goto bad;
+	if (!chan_replay_ok((u32)current->tgid, f.seq))
+		goto bad;
+
+	atomic64_inc(&g_hits);
+	atomic64_inc(&g_reqs);
+	return QM_dispatch_ioctl(f.op, (unsigned long)f.arg);
+bad:
+	atomic64_inc(&g_bad);
+	return -EPERM;
+}
+
+static bool chan_allowed(const struct pt_regs *regs)
+{
+	unsigned long fd = regs->regs[0];
+
+	WRITE_ONCE(g_chan_seen, READ_ONCE(g_chan_seen) + 1);
+	WRITE_ONCE(g_chan_last_fd, (unsigned int)fd);
+	if (fd == QM_RT_FD_PROBE)
+		WRITE_ONCE(g_chan_probe_seen, READ_ONCE(g_chan_probe_seen) + 1);
+	/* uid_eq 比的是 kuid；非初始 user ns 里会恒假，故同时看 .val 与 cap */
+	if (!uid_eq(current_euid(), GLOBAL_ROOT_UID) &&
+	    !uid_eq(current_uid(), GLOBAL_ROOT_UID) &&
+	    current_euid().val != 0 && current_uid().val != 0 &&
+	    !capable(CAP_SYS_ADMIN)) {
+		WRITE_ONCE(g_chan_bad, READ_ONCE(g_chan_bad) + 1);
+		return false;
+	}
+	/* RT 方式：fd 直接编码操作码（基址 0x5A0，避免与 RT 的 0x259 冲突） */
+	if (fd < QM_RT_FD_BASE || fd > QM_RT_FD_LAST)
+		return false;
+	WRITE_ONCE(g_chan_hit, READ_ONCE(g_chan_hit) + 1);
+	return true;
+}
+
+static long chan_dispatch(const struct pt_regs *regs)
+{
+	struct QM_rt_hdr h;
+	unsigned long fd = regs->regs[0];
+	void __user *uptr = (void __user *)regs->regs[1];
+	unsigned int idx;
+	unsigned int op;
+
+	idx = (unsigned int)(fd - QM_RT_FD_BASE);
+	op = (unsigned int)QM_OP_BASE | idx;
+
+	if (op == QM_HOOK_PROBE_OP)
+		return (long)QM_CHAN_PROBE_OK;
+
+	if (!uptr)
+		return -EFAULT;
+	if (copy_from_user(&h, uptr, sizeof(h))) {
+		atomic64_inc(&g_bad);
+		return -EFAULT;
+	}
+	return chan_call(op, (unsigned long)h.a);
+}
+
+int QM_hook_prctl_c(const struct pt_regs *regs, long *out)
+{
+	if (!READ_ONCE(g_on))
+		return 0;
+	if (!chan_allowed(regs))
+		return 0;
+	*out = chan_dispatch(regs);
+	return 1;
+}
+
+/* 表钩子：sys_call_table[__NR_ioctl] 直接指向本 shim */
+u64 QM_table_orig;
+
+extern char QM_hook_tramp[];
+extern char QM_hook_tramp_back[];
+extern char QM_hook_shim[];
+
+asm(
+".pushsection .text\n"
+".global QM_hook_shim\n"
+".align 4\n"
+"QM_hook_shim:\n"
+"	.inst	0xd50324df\n"
+"	stp	x29, x30, [sp, #-32]!\n"
+"	mov	x29, sp\n"
+"	add	x1, sp, #16\n"
+"	bl	QM_hook_prctl_c\n"
+"	cbnz	w0, 1f\n"
+"	ldp	x29, x30, [sp], #32\n"
+"	b	QM_hook_tramp\n"
+"1:\n"
+"	ldr	x0, [sp, #16]\n"
+"	ldp	x29, x30, [sp], #32\n"
+"	ret\n"
+".global QM_hook_tramp\n"
+".align 4\n"
+"QM_hook_tramp:\n"
+"	.word 0\n"
+"	.word 0\n"
+"	.word 0\n"
+"	.word 0\n"
+"	ldr	x16, QM_hook_tramp_back\n"
+"	br	x16\n"
+".global QM_hook_tramp_back\n"
+".align 3\n"
+"QM_hook_tramp_back:\n"
+"	.quad 0\n"
+".popsection\n");
+
+static int forcerw_patch(unsigned long addr, const void *buf, size_t len)
+{
+	unsigned long page = addr & PAGE_MASK;
+	size_t off = (size_t)(addr & ~PAGE_MASK);
+	int r = QM_force_kernel_page_rw(page, true);
+
+	if (r)
+		return r;
+	memcpy((void *)(page + off), buf, len);
+	QM_flush_kernel_code((void *)page, PAGE_SIZE);
+	(void)QM_force_kernel_page_rw(page, false);
+	return 0;
+}
+
+static int inline_patch(unsigned long addr, const void *buf, size_t len)
+{
+	int r = QM_patch_kernel_text(addr, buf, len);
+
+	if (r) {
+		hook_log(PFX "patch(text) 失败 %d, 改用直接置页可写\n", r);
+		r = forcerw_patch(addr, buf, len);
+	}
+	return r;
+}
+
+static int inline_install(unsigned long target)
+{
+	u8 stub[16];
+	u8 tramp[32];
+	unsigned long shim = (unsigned long)QM_hook_shim;
+	unsigned long back = target + 16;
+	int i, ret;
+
+	if (!target)
+		return -EINVAL;
+	memcpy(g_saved, (const void *)target, sizeof(g_saved));
+
+	memset(tramp, 0, sizeof(tramp));
+	memcpy(tramp, g_saved, sizeof(g_saved));
+	memcpy(&tramp[16], &back, sizeof(back));
+
+	ret = QM_patch_kernel_text((unsigned long)QM_hook_tramp, tramp, 16);
+	if (ret)
+		return ret;
+	ret = QM_patch_kernel_text((unsigned long)QM_hook_tramp + 16, &back,
+				     sizeof(back));
+	if (ret)
+		return ret;
+
+	memset(stub, 0, sizeof(stub));
+	{
+		u32 insn[2];
+		insn[0] = 0x58000000u | (0x10u << 5) | 0x2;
+		insn[1] = 0xd61f0000u | ((u32)16 << 5);
+		memcpy(stub, insn, 8);
+		memcpy(stub + 8, &shim, 8);
+	}
+	ret = inline_patch(target, stub, sizeof(stub));
+	if (ret)
+		return ret;
+	{
+		u8 back_bytes[16];
+
+		memcpy(back_bytes, (const void *)target, sizeof(back_bytes));
+		if (memcmp(back_bytes, stub, sizeof(stub))) {
+			hook_log(PFX "内联回读校验失败, 撤销补丁\n");
+			inline_patch(target, g_saved, sizeof(g_saved));
+			return -EIO;
+		}
+	}
+
+	for (i = 0; i < 4; i++)
+		hook_log(PFX "saved[%d]=0x%lx\n", i, g_saved[i]);
+	g_inline = true;
+	g_engine = "inline";
+	return 0;
+}
+
+static void inline_remove(void)
+{
+	if (!g_inline || !g_target)
+		return;
+	inline_patch(g_target, g_saved, sizeof(g_saved));
+	g_inline = false;
+}
+
+/*
+ * 表项处理函数：纯 C，不做任何汇编 literal 池重定位
+ * （之前用 asm shim 会在模块重定位阶段报 overflow in relocation type 273）
+ */
+long QM_table_c(const struct pt_regs *regs)
+{
+	if (READ_ONCE(g_on) && chan_allowed(regs))
+		return chan_dispatch(regs);
+
+	if (QM_table_orig)
+		return ((long (*)(const struct pt_regs *))QM_table_orig)(regs);
+	return -ENOSYS;
+}
+
+static unsigned long g_sct_slot;   /* &sys_call_table[__NR_ioctl] */
+static unsigned long g_sct_orig;
+
+#ifndef __NR_ioctl
+#define __NR_ioctl 29
+#endif
+
+static int table_install(void)
+{
+	unsigned long sct;
+	unsigned long slot;
+	unsigned long shim = (unsigned long)QM_table_c;
+	int r;
+
+	sct = QM_kallsyms_lookup_name("sys_call_table");
+	if (!sct) {
+		hook_log(PFX "kallsyms 取不到 sys_call_table\n");
+		return -ENOENT;
+	}
+	slot = sct + (unsigned long)__NR_ioctl * sizeof(unsigned long);
+	g_sct_orig = *(unsigned long *)slot;
+	if (!g_sct_orig) {
+		hook_log(PFX "sys_call_table[%d] 为空, 放弃\n", __NR_ioctl);
+		return -EIO;
+	}
+	QM_table_orig = g_sct_orig;
+
+	r = inline_patch(slot, &shim, sizeof(shim));
+	if (r) {
+		hook_log(PFX "改写 sys_call_table 失败 %d\n", r);
+		return r;
+	}
+	g_sct_slot = slot;
+	return 0;
+}
+
+static void table_remove(void)
+{
+	if (!g_sct_slot || !g_sct_orig)
+		return;
+	inline_patch(g_sct_slot, &g_sct_orig, sizeof(g_sct_orig));
+	g_sct_slot = 0;
+}
+
+static struct kretprobe g_krp;
+
+/*
+ * 注意：kretprobe 挂在 __arm64_sys_ioctl 上时，regs->regs[0] 是该函数的第一个
+ * 入参（const struct pt_regs *uregs），不是 syscall 的 fd；必须再解一层。
+ */
+static struct pt_regs *hook_uregs(struct pt_regs *regs)
+{
+	struct pt_regs *ur = (struct pt_regs *)regs->regs[0];
+
+	if (!ur || !user_mode(ur))
+		return NULL;
+	return ur;
+}
+
+static int krp_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct pt_regs *ur = hook_uregs(regs);
+	u64 *slot = (u64 *)ri->data;
+
+	*slot = 0;
+	if (!READ_ONCE(g_on) || !ur)
+		return 0;
+	if (!chan_allowed(ur))
+		return 0;
+	*slot = (u64)(uintptr_t)ur;   /* 返回时会话里 regs[0] 已是返回值，必须提前存 */
+	return 1;
+}
+
+static int krp_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct pt_regs *ur = (struct pt_regs *)(uintptr_t)(*(u64 *)ri->data);
+
+	if (!ur)
+		return 0;
+	regs->regs[0] = (unsigned long)chan_dispatch(ur);
+	return 1;
+}
+
+static int kprobe_install(void)
+{
+	static const char *const syms[] = {
+		/* GKI(CFI) 的 sys_call_table 指向 .cfi_jt 跳板，优先挂它 */
+		"__arm64_sys_ioctl.cfi_jt",
+		"__arm64_sys_ioctl",
+		"__se_sys_ioctl",
+		"sys_ioctl",
+	};
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(syms); i++) {
+		int r;
+
+		memset(&g_krp, 0, sizeof(g_krp));
+		g_krp.kp.symbol_name = syms[i];
+		g_krp.entry_handler = krp_entry;
+		g_krp.handler = krp_ret;
+		g_krp.maxactive = 32;
+		g_krp.data_size = sizeof(u64);
+		r = register_kretprobe(&g_krp);
+		if (r == 0) {
+			g_engine = "kretprobe";
+			strscpy(g_chan_engine, syms[i], sizeof(g_chan_engine));
+			return 0;
+		}
+		g_krp.kp.addr = NULL;
+	}
+	return -ENOENT;
+}
+
+int QM_hook_install(void)
+{
+	unsigned long target;
+	int tbl_ret = -9999, kp_ret = -9999;
+
+	if (!READ_ONCE(chan_install)) {
+		QM_hook_stage("hook-disabled");
+		strscpy(g_chan_engine, "disabled(chan_install=0)", sizeof(g_chan_engine));
+		return 0;
+	}
+	QM_hook_stage("hook-enter");
+	strscpy(g_chan_engine, "enter", sizeof(g_chan_engine));
+	chan_key_build();
+	if (READ_ONCE(g_on)) {
+		QM_hook_stage("hook-already-on");
+		return 0;
+	}
+
+	target = QM_kallsyms_lookup_name("__arm64_sys_ioctl.cfi_jt");
+	if (!target)
+		target = QM_kallsyms_lookup_name("__arm64_sys_ioctl");
+	if (!target)
+		target = QM_kallsyms_lookup_name("sys_ioctl");
+
+	if (!target) {
+		/* GKI 上 kallsyms_lookup_name 常常不可用：用一次性 kprobe 取地址 */
+		static const char *const probe_syms[] = {
+			"__arm64_sys_ioctl.cfi_jt",
+			"__arm64_sys_ioctl",
+			"__se_sys_ioctl",
+			"sys_ioctl",
+		};
+		struct kprobe kp;
+		int i;
+
+		for (i = 0; i < ARRAY_SIZE(probe_syms); i++) {
+			memset(&kp, 0, sizeof(kp));
+			kp.symbol_name = probe_syms[i];
+			if (register_kprobe(&kp) == 0) {
+				target = (unsigned long)kp.addr;
+				unregister_kprobe(&kp);
+				hook_log(PFX "kprobe 取到 %s=%lx\n", probe_syms[i], target);
+				break;
+			}
+		}
+	}
+	g_target = target;
+
+	WRITE_ONCE(g_on, true);
+
+	tbl_ret = -9999;
+	kp_ret = -9999;
+	if (hook_engine == 4 || hook_engine == 0) {
+		if (rthook_install_ioctl() == 0) {
+			g_engine = "rt";
+			strscpy(g_chan_engine, rthook_engine_name(), sizeof(g_chan_engine));
+			QM_hook_stage("rt-ok");
+			return 0;
+		}
+		QM_hook_stage("rt-fail");
+	}
+	if (hook_engine == 3) {
+		tbl_ret = table_install();
+		if (tbl_ret == 0) {
+			g_engine = "table";
+			strscpy(g_chan_engine, "sys_call_table", sizeof(g_chan_engine));
+			QM_hook_stage("table-ok");
+			hook_log(PFX "表钩子就绪: sys_call_table[%d]\n", __NR_ioctl);
+			return 0;
+		}
+		hook_log(PFX "表钩子失败 %d, 继续尝试内联/kprobe\n", tbl_ret);
+		QM_hook_stage("table-fail");
+	}
+	if (hook_engine != 1 && hook_engine != 3 && target) {
+		if (inline_install(target) == 0) {
+			strscpy(g_chan_engine, "inline", sizeof(g_chan_engine));
+			hook_log(PFX "内联 ioctl hook 就绪 (fd=0x%x)\n", QM_CHAN_FD);
+			return 0;
+		}
+		if (!READ_ONCE(hook_kprobe_fb)) {
+			hook_log(PFX "内联 hook 失败, 且未开启 kprobe 兜底(hook_kprobe_fb=1)\n");
+			WRITE_ONCE(g_on, false);
+			g_engine = "off";
+			return -ENOENT;
+		}
+		hook_log(PFX "内联 hook 失败, 按 hook_kprobe_fb=1 回退 kretprobe(会掉帧)\n");
+	}
+	if (hook_engine != 2) {
+		kp_ret = kprobe_install();
+		if (kp_ret == 0) {
+			hook_log(PFX "kretprobe(ioctl) 就绪 (fd=0x%x, sym=%s)\n",
+				 QM_CHAN_FD, g_chan_engine);
+			return 0;
+		}
+	}
+	WRITE_ONCE(g_on, false);
+	g_engine = "off";
+	snprintf(g_chan_engine, sizeof(g_chan_engine), "off(tbl=%d,kp=%d,tgt=%d)",
+		 tbl_ret, kp_ret, target ? 1 : 0);
+	hook_log(PFX "通道全部失败 tbl=%d kp=%d\n", tbl_ret, kp_ret);
+		QM_hook_stage("all-fail");
+	/* 不再中止加载：让参数可读，便于现场定位 */
+	return 0;
+}
+
+void QM_hook_remove(void)
+{
+	/*
+	 * 不能再用 if (!g_on) return; 做早退：install 的每条失败分支都会把
+	 * g_on 置 false（entry 还把失败吞成 0），于是卸载时会整段跳过清理，
+	 * 留下已打补丁的内核 text / 已注册的 kretprobe → 卸载后取指崩溃。
+	 * 各子清理函数自带状态守卫，重复调用是幂等的。
+	 */
+	WRITE_ONCE(g_on, false);
+	synchronize_rcu();
+	rthook_remove_ioctl();
+	table_remove();
+	inline_remove();
+	if (g_krp.kp.addr) {
+		unregister_kretprobe(&g_krp);
+		g_krp.kp.addr = NULL;
+	}
+	WRITE_ONCE(g_on, false);
+	g_engine = "off";
+	strscpy(g_chan_engine, "off", sizeof(g_chan_engine));
+}
+
+int QM_hook_state(void)
+{
+	return READ_ONCE(g_on) ? 1 : 0;
+}
+
+const char *QM_hook_engine(void)
+{
+	return g_engine;
+}
