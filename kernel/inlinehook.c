@@ -11,24 +11,77 @@
 
 #include "inlinehook.h"
 #include "memory.h"
+#include "resolve.h"
 
 /*
  * 可执行内存分配器跨版本差异：
- *   >= 6.10 : module_alloc 已被 execmem API 取代
+ *   >= 6.10 : execmem_alloc / execmem_free
  *   >= 4.20 : module_alloc / module_memfree
  *   <  4.20 : module_alloc / vfree（4.19 配对释放就是 vfree）
+ *
+ * 这些函数在 Android GKI 上并不一定导出。直接调用会让 QM.ko 留下同名
+ * 未解析符号，insmod 时整体失败；因此改成运行时解析，找不到时只影响
+ * inline hook 安装，不拖垮驱动本体。
  */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)
 #include <linux/execmem.h>
-#define QM_EXEC_ALLOC(sz)	execmem_alloc(EXECMEM_MODULE_TEXT, (sz))
-#define QM_EXEC_FREE(p)	execmem_free(p)
-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(4, 20, 0)
-#define QM_EXEC_ALLOC(sz)	module_alloc(sz)
-#define QM_EXEC_FREE(p)	module_memfree(p)
+typedef void *(*qm_exec_alloc_fn_t)(enum execmem_type type, unsigned long size);
 #else
-#define QM_EXEC_ALLOC(sz)	module_alloc(sz)
-#define QM_EXEC_FREE(p)	vfree(p)
+typedef void *(*qm_exec_alloc_fn_t)(unsigned long size);
 #endif
+
+static qm_exec_alloc_fn_t g_qm_exec_alloc;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 20, 0)
+static void (*g_qm_exec_free)(void *addr);
+#endif
+
+static void *qm_exec_alloc(unsigned long size)
+{
+	qm_exec_alloc_fn_t fn = READ_ONCE(g_qm_exec_alloc);
+
+	if (!fn) {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)
+		fn = (qm_exec_alloc_fn_t)QM_resolve_sym("execmem_alloc");
+#else
+		fn = (qm_exec_alloc_fn_t)QM_resolve_sym("module_alloc");
+#endif
+		if (fn)
+			WRITE_ONCE(g_qm_exec_alloc, fn);
+	}
+	if (!fn)
+		return NULL;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)
+	return fn(EXECMEM_MODULE_TEXT, size);
+#else
+	return fn(size);
+#endif
+}
+
+static void qm_exec_free(void *addr)
+{
+	if (!addr)
+		return;
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 20, 0)
+	vfree(addr);
+#else
+	{
+		void (*fn)(void *addr);
+
+		fn = READ_ONCE(g_qm_exec_free);
+		if (!fn) {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)
+			fn = (void (*)(void *))QM_resolve_sym("execmem_free");
+#else
+			fn = (void (*)(void *))QM_resolve_sym("module_memfree");
+#endif
+			if (fn)
+				WRITE_ONCE(g_qm_exec_free, fn);
+		}
+		if (fn)
+			fn(addr);
+	}
+#endif
+}
 
 #define IH_STUB_LEN	16
 #define IH_SAVE_INSNS	4
@@ -91,7 +144,7 @@ struct QM_ih_hook *QM_ih_install(unsigned long target, unsigned long replace)
 	 * （3 参 → 2 参），跨版本签名不一致；module_alloc 各版本都可用，
 	 * 且返回的就是可执行映射。
 	 */
-	h->tramp = (unsigned long)QM_EXEC_ALLOC(PAGE_SIZE);
+	h->tramp = (unsigned long)qm_exec_alloc(PAGE_SIZE);
 	if (!h->tramp) {
 		kfree(h);
 		return NULL;
@@ -110,7 +163,7 @@ struct QM_ih_hook *QM_ih_install(unsigned long target, unsigned long replace)
 	r = ih_patch(target, stub, IH_STUB_LEN);
 	if (r) {
 		mutex_unlock(&g_ih_lock);
-		QM_EXEC_FREE((void *)h->tramp);
+		qm_exec_free((void *)h->tramp);
 		kfree(h);
 		return NULL;
 	}
@@ -153,7 +206,7 @@ void QM_ih_remove(struct QM_ih_hook *hook)
 	mutex_unlock(&g_ih_lock);
 
 	if (hook->tramp)
-		QM_EXEC_FREE((void *)hook->tramp);
+		qm_exec_free((void *)hook->tramp);
 	kfree(hook);
 }
 
@@ -170,7 +223,7 @@ void QM_ih_remove_all(void)
 		n = h->next;
 		ih_patch(h->target, h->saved, IH_SAVE_INSNS * 4);
 		if (h->tramp)
-			QM_EXEC_FREE((void *)h->tramp);
+			qm_exec_free((void *)h->tramp);
 		kfree(h);
 		h = n;
 	}

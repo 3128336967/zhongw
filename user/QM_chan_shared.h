@@ -43,6 +43,10 @@ struct QM_vmemrw {
 	uint64_t size;
 };
 
+/*
+ * 布局必须与内核端完全一致（64 字节）。不要加 packed：packed 会让编译器
+ * 认为 int 成员可能未对齐，__atomic_* 可能降级为外部 libatomic 调用。
+ */
 struct QM_chan_req {
 	volatile int kernel;
 	volatile int user;
@@ -53,7 +57,7 @@ struct QM_chan_req {
 	struct QM_vmemrw rw;
 	uint64_t arg0;
 	uint64_t arg1;
-} __attribute__((packed));
+};
 
 static struct QM_chan_req *g_wreq;
 static void *g_wpage;

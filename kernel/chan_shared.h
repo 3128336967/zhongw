@@ -39,6 +39,12 @@ struct QM_vmemrw {
 };
 
 /* 请求页布局：固定 4KB，首 64 字节是控制区 */
+/*
+ * 注意：不要加 __packed。字段布局本身固定为 64 字节且天然对齐；一旦标成
+ * packed，编译器会认为这些 int 成员可能未对齐，把 __atomic_load_n /
+ * __atomic_store_n 降级成对 __atomic_load_4 / __atomic_store_4 的外部调用。
+ * 内核没有这两个符号，模块会在 insmod 时报 Unknown symbol 并整体加载失败。
+ */
 struct QM_chan_req {
 	volatile int kernel;	/* 用户态置 1：有请求 */
 	volatile int user;	/* 内核置 1：已完成 */
@@ -49,7 +55,7 @@ struct QM_chan_req {
 	struct QM_vmemrw rw;
 	u64 arg0;		/* 透传参数 */
 	u64 arg1;
-} __packed;
+};
 
 struct QM_chan_info {
 	u64 page_va;		/* 用户态请求页地址 */

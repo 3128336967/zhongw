@@ -33,6 +33,8 @@ endif
 
 # 移植的 ARM64 解码器 / 指令执行器（完整实现，非替代方案）
 ext_objs := ext/arm64_decode/arm64_decode.o \
+            ext/arm64_decode/arm64_decode_sme.o \
+            ext/arm64_decode/arm64_decode_sve.o \
             ext/arm64_decode/arm64_decode_branch.o \
             ext/arm64_decode/arm64_decode_immediate.o \
             ext/arm64_decode/arm64_decode_ldst.o \

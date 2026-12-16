@@ -63,7 +63,18 @@ int QM_module_base_by_name(const char *name, unsigned long *base,
 	 */
 	return -EOPNOTSUPP;
 #else
-	struct module *m = find_module(name);
+	struct module *(*find_module_fn)(const char *name);
+	struct module *m;
+
+	/*
+	 * find_module 不是 GKI 导出符号，直接调用会让整个 QM.ko 无法加载。
+	 * 这里按名字运行时解析；解析不到就按“不支持”处理。
+	 */
+	find_module_fn = (struct module *(*)(const char *))
+			QM_resolve_sym("find_module");
+	if (!find_module_fn)
+		return -EOPNOTSUPP;
+	m = find_module_fn(name);
 
 	if (!m)
 		return -ENOENT;
