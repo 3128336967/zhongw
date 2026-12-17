@@ -894,6 +894,9 @@ jobs:
           awk '
             NR==FNR { exported[$2] = 1; next }
             $1 == "__this_module" || $1 == "module_layout" { next }
+            # CFI 在生成 Module.symvers 之后才打开；__cfi_*/__ubsan_* 是编译器
+            # 运行时符号，设备内核有，但这份提前生成的 symvers 里不会出现。
+            $1 ~ /^__cfi_/ || $1 ~ /^__kcfi_/ || $1 ~ /^__ubsan_/ { next }
             !($1 in exported) {
               print "::error::导入符号 " $1 " 没有导出，insmod 会报 Unknown symbol"
               miss = 1
