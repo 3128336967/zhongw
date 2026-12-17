@@ -883,6 +883,48 @@ jobs:
           make ARCH=arm64 $CCP CROSS_COMPILE=aarch64-linux-gnu- $HCF \
             KBUILD_MODPOST_WARN=1 QM_FULL_EMU=${FULL_EMU:-0} -j"$(nproc)" M=drivers/QM modules
 
+      - name: Check unexported imports
+        # 模块里只要 import 了没导出的符号，insmod 就会 Unknown symbol 失败，
+        # 而 kbuild 不一定会拦下来（配置里保留了 KBUILD_MODPOST_WARN=1）。
+        run: |
+          set -euo pipefail
+          cd kernel-src
+          KM=drivers/QM/QM.ko
+          nm -u "$KM" | awk '{print $NF}' | sort -u > /tmp/qm_imports.txt
+          awk '
+            NR==FNR { exported[$2] = 1; next }
+            $1 == "__this_module" || $1 == "module_layout" { next }
+            !($1 in exported) {
+              print "::error::导入符号 " $1 " 没有导出，insmod 会报 Unknown symbol"
+              miss = 1
+            }
+            END { exit miss }
+          ' Module.symvers /tmp/qm_imports.txt
+
+      - name: Check unsupported module relocations
+        # arm64 模块加载器不支持 GOT 重定位。弱符号/错误 PIC 代码若生成 GOT，
+        # 这里拦住，避免刷入时 "Exec format error / unsupported RELA relocation"。
+        run: |
+          set -euo pipefail
+          cd kernel-src
+          KM=drivers/QM/QM.ko
+          sed -n 's/^[[:space:]]*case \(R_AARCH64_[A-Z0-9_]*\):.*/\1/p' \
+            arch/arm64/kernel/module.c | sort -u > /tmp/qm_supported_relocs.txt
+          if [ ! -s /tmp/qm_supported_relocs.txt ]; then
+            echo "::error::arch/arm64/kernel/module.c 中没有找到支持的重定位类型"
+            exit 1
+          fi
+          readelf -rW "$KM" \
+            | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^R_AARCH64_/) print $i }' \
+            | sort -u > /tmp/qm_used_relocs.txt
+          BAD=$(comm -23 /tmp/qm_used_relocs.txt /tmp/qm_supported_relocs.txt)
+          if [ -n "$BAD" ]; then
+            echo "::error::模块使用了内核加载器不支持的重定位:"
+            echo "$BAD"
+            exit 1
+          fi
+          echo "[OK] 模块重定位类型全部受内核支持"
+
       - name: Zero __versions (no-CRC route)
         if: matrix.zero_versions
         run: |

@@ -34,6 +34,14 @@
 #include "api.h"
 #include <linux/rcupdate.h>
 bool g_QM_unloading;
+/*
+ * 这三个诊断缓冲在多个编译单元共享，必须只有一份非弱定义。
+ * 之前放在 comm.h 里用 weak 定义，编译后会生成 GOT 重定位，
+ * arm64 模块加载器不支持，刷入时报 unsupported RELA relocation: 312。
+ */
+char g_QM_diag_cb[192] = "clonebp: uninit";
+char g_QM_diag_ph[192] = "pagehook: uninit";
+char g_QM_diag_sm[192] = "sharemem: uninit";
 static struct driver_session *g_sess;
 
 extern int  QM_hide_reap(void);

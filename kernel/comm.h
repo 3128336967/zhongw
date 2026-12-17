@@ -316,9 +316,15 @@ typedef struct _SHAREMEM_REQUEST
 	uint64_t caller_address;
 	uint64_t allocated_size;
 } SHAREMEM_REQUEST, *PSHAREMEM_REQUEST;
-__attribute__((weak)) char g_QM_diag_cb[192] = "clonebp: uninit";
-__attribute__((weak)) char g_QM_diag_ph[192] = "pagehook: uninit";
-__attribute__((weak)) char g_QM_diag_sm[192] = "sharemem: uninit";
+/*
+ * 唯一一份强定义在 entry.c。这里不能用 __attribute__((weak))：
+ * 弱符号在 PIC 代码中会生成 GOT 重定位，而 arm64 模块加载器不支持
+ * R_AARCH64_ADR_GOT_PAGE / R_AARCH64_LD64_GOT_LO12_NC，insmod 会报
+ * "unsupported RELA relocation: 312"。
+ */
+extern char g_QM_diag_cb[192];
+extern char g_QM_diag_ph[192];
+extern char g_QM_diag_sm[192];
 #define QM_DIAG_MAX 1024
 typedef struct _PARAS_STATE
 {
