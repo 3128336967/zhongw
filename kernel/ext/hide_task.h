@@ -107,7 +107,7 @@ static bool hide_task_match_pid(pid_t pid)
     if (pid <= 0) return false;
 
     rcu_read_lock();
-    struct task_struct *task = find_task_by_vpid(pid);
+    struct task_struct *task = QM_find_task_by_vpid(pid);
     if (task) matched = hide_task_match_tgid(READ_ONCE(task->tgid));
     rcu_read_unlock();
 

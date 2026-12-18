@@ -22,6 +22,7 @@
 #include "arm64_encode/arm64_encode.h"
 #include "arm64_reg.h"
 #include "klog/lsdriver_log.h"
+#include "../sym.h"
 
 /* 5.8 之前没有 mmap_write_lock()/mmap_write_unlock() 辅助函数 */
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0)
@@ -36,20 +37,7 @@
 // 屏蔽 CFI KCFI检查，统一利用 kprobe 获取 kallsyms_lookup_name 地址
 __attribute__((no_sanitize("cfi", "kcfi"))) static inline unsigned long generic_kallsyms_lookup_name(const char *name)
 {
-    unsigned long (*fn_kallsyms_lookup_name)(const char *name) = NULL;
-    struct kprobe kp = {0};
-
-    if (!fn_kallsyms_lookup_name)
-    {
-        kp.symbol_name = "kallsyms_lookup_name";
-        if (register_kprobe(&kp) < 0) return 0;
-        fn_kallsyms_lookup_name = (void *)kp.addr;
-        unregister_kprobe(&kp);
-    }
-
-    if (!fn_kallsyms_lookup_name) return 0;
-
-    return fn_kallsyms_lookup_name(name);
+    return QM_kallsyms_lookup_name(name);
 }
 //不是热路径没必要加__attribute__((__section__(".data..read_mostly")));，收益等于0;
 static int (*fn_aarch64_insn_patch_text)(void *addrs[], uint32_t insts[], int cnt);
@@ -359,7 +347,7 @@ static inline bool user_range_writable(struct mm_struct *mm, uint64_t address, s
 static inline struct mm_struct *get_mm_by_pid(pid_t pid)
 {
     rcu_read_lock();
-    struct task_struct *task = find_task_by_vpid(pid);
+    struct task_struct *task = QM_find_task_by_vpid(pid);
     struct mm_struct *mm = task ? get_task_mm(task) : NULL;
     rcu_read_unlock();
 
