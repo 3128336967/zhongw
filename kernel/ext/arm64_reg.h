@@ -1093,7 +1093,8 @@ static inline unsigned long read_sctlr_el1(void)
 #ifndef ARM_SMCCC_OWNER_VENDOR_HYP
 #define ARM_SMCCC_OWNER_VENDOR_HYP 6
 #endif
-#ifndef SMCCC_CONDUIT_HVC
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 0, 0) && \
+    LINUX_VERSION_CODE < KERNEL_VERSION(5, 4, 190)
 #ifndef SMCCC_CONDUIT_NONE
 #define SMCCC_CONDUIT_NONE 0x0
 #endif
