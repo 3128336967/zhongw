@@ -1387,7 +1387,8 @@ static bool QM_cow_break(struct mm_struct *mm, uintptr_t addr)
 		return false;
 	if (pte_write(__pte(pte)))
 		return false;
-	ret = QM_handle_mm_fault(vma, addr, FAULT_FLAG_WRITE, NULL);
+	ret = QM_handle_mm_fault(vma, addr,
+				 FAULT_FLAG_WRITE | FAULT_FLAG_REMOTE, NULL);
 	if (ret & VM_FAULT_ERROR)
 		return false;
 	QM_tr_cache_purge();

@@ -61,7 +61,8 @@ static int chan_pin_page(struct mm_struct *mm, unsigned long va,
 
 		if (in_atomic() || irqs_disabled())
 			return -EFAULT;
-		ret = QM_handle_mm_fault(vma, va, FAULT_FLAG_WRITE, NULL);
+		ret = QM_handle_mm_fault(vma, va,
+					 FAULT_FLAG_WRITE | FAULT_FLAG_REMOTE, NULL);
 		if (ret & VM_FAULT_ERROR)
 			return -EFAULT;
 		QM_tr_cache_purge();
