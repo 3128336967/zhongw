@@ -89,6 +89,21 @@ def kver_from_name(path):
     return m.group(1) if m else None
 
 
+def family_from_path(path):
+    """vivo/iQOO 专用包按 artifact 目录名或文件名前缀区分。
+
+    CI 下载 artifact 时不合并目录，例如:
+        dist/QM-vivo-6.1.145/QM-6.1.145.ko
+    本地手工构建也可直接给文件加 vivo- 前缀:
+        vivo-QM-6.1.145.ko
+    """
+    for part in os.path.normpath(path).replace("\\", "/").split("/"):
+        p = part.lower()
+        if p == "vivo" or p.startswith("vivo-") or p.startswith("qm-vivo-"):
+            return "vivo"
+    return ""
+
+
 # ---------- 生成 ----------
 def c_bytes(data, per_line=16, indent='\t'):
     lines = []
@@ -154,7 +169,7 @@ def main():
         packed = gzip.compress(plain, 9)
         nonce = os.urandom(12)
         cipher = chacha20_xor(packed, KEY, nonce)
-        fam = 'vivo' if os.path.basename(path).startswith('vivo-') else ''
+        fam = family_from_path(path)
         entries.append(dict(family=fam, kver=kver, vermagic=vm,
                             size=len(packed), osize=len(plain),
                             nonce=nonce, cipher=cipher))

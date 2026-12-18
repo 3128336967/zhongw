@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
@@ -36,25 +37,88 @@
 
 #define TAG K_CYA "[+]" K_RST
 
+/*
+ * 启动器把授权 blob 通过 --auth <blob> 传进来。
+ * 兼容 "--auth=blob" 写法，也不限定它必须排在第 1、2 位。
+ */
+static const char *find_auth_blob(int argc, char **argv)
+{
+	int i;
+
+	for (i = 1; i < argc; i++) {
+		if (!strcmp(argv[i], "--auth")) {
+			if (i + 1 < argc)
+				return argv[i + 1];
+			return NULL;
+		}
+		if (!strncmp(argv[i], "--auth=", 7))
+			return argv[i] + 7;
+	}
+	return NULL;
+}
+
+/* ko 路径 = 第一个非 --auth 参数；没有返回 NULL */
+static const char *find_ko_path(int argc, char **argv)
+{
+	int i;
+
+	for (i = 1; i < argc; i++) {
+		if (!strcmp(argv[i], "--auth")) {
+			i++;
+			continue;
+		}
+		if (!strncmp(argv[i], "--auth=", 7))
+			continue;
+		return argv[i];
+	}
+	return NULL;
+}
+
+/* 把一个参数按 shell 规则追加到 dst，用于 su 重执行时原样带过去 */
+static void append_quoted_arg(char *dst, size_t cap, const char *arg)
+{
+	size_t n = strlen(dst);
+	const char *p;
+
+	if (n + 4 >= cap)
+		return;
+	dst[n++] = ' ';
+	dst[n++] = '\'';
+	for (p = arg; *p; p++) {
+		if (n + 6 >= cap)
+			break;
+		if (*p == '\'') {
+			memcpy(dst + n, "'\\''", 4);
+			n += 4;
+		} else {
+			dst[n++] = *p;
+		}
+	}
+	dst[n++] = '\'';
+	dst[n] = '\0';
+}
+
 static void banner(int argc, char **argv)
 {
+	const char *blob = find_auth_blob(argc, argv);
+
     if (!auth_init("SK_1c14f6abfeba1bdb2cf41d2273bb8bf7", "WangDaXia2026SecretKey!@#$%^"))
     {
         fprintf(stderr, "[auth] SDK 初始化失败\n");
         exit(-1);
     }
 
-    // 需要 --auth <base64_blob>，由启动器用 RSA 公钥加密后传入
-    if (argc < 3 || strcmp(argv[1], "--auth") != 0)
+    // 授权 blob 由启动器用 RSA 公钥加密后通过 --auth 传入
+    if (!blob || !blob[0])
     {
-        fprintf(stderr, "数据异常\n");
+        fprintf(stderr, "[auth] 启动器没有传授权 blob（需要 --auth <blob> 参数）\n");
         exit(-2);
     }
 
     auth_payload_t payload = {0};
-    if (!auth_decrypt_payload_c(argv[2], &payload))
+    if (!auth_decrypt_payload_c(blob, &payload))
     {
-        fprintf(stderr, "解密失败\n");
+        fprintf(stderr, "[auth] 授权 blob 解密失败（可能被截断或公钥不匹配）\n");
         exit(-1);
     }
 
@@ -338,15 +402,19 @@ static void dump_dmesg(void)
 
 int main(int argc, char **argv)
 {
-	const char *ko = (argc > 3) ? argv[3] : KO_DEFAULT;
+	const char *ko = find_ko_path(argc, argv);
+	bool ko_given = (ko != NULL);
 	struct cfg c;
 	char line[64];
+
+	if (!ko)
+		ko = KO_DEFAULT;
 
 	banner(argc, argv);
 
 	if (getuid() != 0) {
 		char self[512];
-		char cmd[1024];
+		char cmd[2048];
 		ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);
 
 		if (n <= 0) {
@@ -354,14 +422,24 @@ int main(int argc, char **argv)
 			return 1;
 		}
 		self[n] = 0;
-		snprintf(cmd, sizeof(cmd), "%s %s", self, ko);
+		snprintf(cmd, sizeof(cmd), "%s", self);
+		/* 不能只带 ko：--auth <blob> 丢了会被驱动自己判成未授权 */
+		for (int i = 1; i < argc; i++)
+			append_quoted_arg(cmd, sizeof(cmd), argv[i]);
 		k_warn("需要 root, 尝试 su");
 		execlp("su", "su", "-c", cmd, (char *)NULL);
 		k_err("su 不可用");
 		return 1;
 	}
 
-	if (argc <= 3 && QM_payload_cnt > 0) {
+	/*
+	 * 默认走通用载荷；没有显式给 ko、或给的 ko 不存在时，从内嵌载荷解出来。
+	 * 启动器带 --auth <blob> 时 argc 会大于 3，不能再用 argc 判断。
+	 */
+	bool embedded = (QM_payload_cnt > 0 &&
+			 (!ko_given || access(ko, R_OK) != 0));
+	QM_payload_set_family("");
+	if (embedded) {
 		int prc = QM_payload_extract(ko);
 
 		if (prc != WPE_OK && prc != WPE_NO_PAYLOAD)
@@ -400,18 +478,39 @@ int main(int argc, char **argv)
 	}
 
 	section(">>>驱动加载<<<");
-	printf(TAG " " K_YEL "是否为 VIVO/iQOO 机型" K_RST " " K_DIM "[1-是/2-否]：" K_RST);
+	printf(TAG " " K_YEL "是否使用 VIVO/iQOO 专用驱动" K_RST " " K_DIM "[1-是/2-否] 默认:2：" K_RST);
 	fflush(stdout);
 	{
-		int is_vivo = 0;
+		int use_vivo = 0;
 
-		if (read_line(line, sizeof(line)) == 0 && line[0] != '2')
-			is_vivo = 1;
-		QM_payload_set_family(is_vivo ? "vivo" : "");
-		if (is_vivo)
+		if (read_line(line, sizeof(line)) == 0 && line[0] == '1')
+			use_vivo = 1;
+		QM_payload_set_family(use_vivo ? "vivo" : "");
+		if (use_vivo) {
 			k_dim("将刷入 VIVO/iQOO 专用驱动");
-		else
+			if (embedded) {
+				char tmp[1024];
+				int n = snprintf(tmp, sizeof(tmp), "%s.new", ko);
+
+				if (n > 0 && (size_t)n < sizeof(tmp)) {
+					int prc = QM_payload_extract(tmp);
+
+					if (prc == WPE_OK) {
+						if (rename(tmp, ko) != 0) {
+							k_warn("替换 %s 失败: %s", ko, strerror(errno));
+							unlink(tmp);
+						}
+					} else {
+						unlink(tmp);
+						k_warn("专用驱动切换失败 rc=%d, 保留已解出的驱动", prc);
+					}
+				} else {
+					k_warn("ko 路径过长, 无法切换专用驱动");
+				}
+			}
+		} else {
 			k_dim("将刷入通用驱动");
+		}
 	}
 
 	{

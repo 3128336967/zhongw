@@ -1082,10 +1082,9 @@ jobs:
         with:
           pattern: QM-*
           path: dist
-          merge-multiple: true
 
       - name: List payload sources
-        run: ls -l dist
+        run: find dist -name '*.ko' -type f | sort
 
       - name: Setup NDK
         run: |
@@ -1096,8 +1095,10 @@ jobs:
           "$ANDROID_NDK_HOME/ndk-build" --version
 
       - name: Generate payload.c
+        shell: bash
         run: |
-          python3 tools/mkpayload.py dist/*.ko -o tools/flasher/jni/payload.c
+          mapfile -t KOS < <(find dist -name '*.ko' -type f | sort)
+          python3 tools/mkpayload.py "${KOS[@]}" -o tools/flasher/jni/payload.c
           wc -c tools/flasher/jni/payload.c
 
       - name: Build flasher
@@ -1135,30 +1136,40 @@ jobs:
           fi
           echo "[OK] 载荷已内嵌"
 
+      - name: Ensure zlib headers for host self-test
+        run: |
+          if [ ! -f /usr/include/zlib.h ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends zlib1g-dev
+          fi
+
       - name: Self test unpack path
+        shell: bash
         run: |
           set -eu
           gcc -O2 -std=gnu11 -Itools/flasher/jni -o /tmp/wt \
             tools/selftest_extract.c \
             tools/flasher/jni/loader.c \
             tools/flasher/jni/chacha20.c \
-            tools/flasher/jni/payload.c
-          # 逐条验：payload.c 每行 { "<family>", "<kver>", "<vermagic>", ... }，取第二列
-          mapfile -t KVERS < <(python3 - <<'PY'
+            tools/flasher/jni/payload.c -lz
+          # 逐条验：payload.c 每行 { "<family>", "<kver>", "<vermagic>", ... }
+          mapfile -t PAYLOADS < <(python3 - <<'PY'
           import re
           s = open("tools/flasher/jni/payload.c").read()
-          print("\n".join(re.findall(r'\{\s*"[^"]*",\s*"([^"]+)"', s)))
+          for fam, kv in re.findall(r'\{\s*"([^"]*)",\s*"([^"]+)"', s):
+              print(f"{kv}\t{fam}")
           PY
           )
-          if [ "${#KVERS[@]}" -eq 0 ]; then
+          if [ "${#PAYLOADS[@]}" -eq 0 ]; then
             echo "::error::payload.c 里没读到内核版本，自检无法进行"
             exit 1
           fi
-          echo "载荷共 ${#KVERS[@]} 条：${KVERS[*]}"
+          echo "载荷共 ${#PAYLOADS[@]} 条"
           n=0
-          for KV in "${KVERS[@]}"; do
+          for ROW in "${PAYLOADS[@]}"; do
+            IFS=$'\t' read -r KV FAM <<< "$ROW"
             OUT="/tmp/selftest-$KV.ko"
-            if ! QM_KVER_FORCE="$KV" /tmp/wt "$OUT" >"/tmp/wt-$KV.log" 2>&1; then
+            if ! QM_KVER_FORCE="$KV" /tmp/wt "$OUT" "$FAM" >"/tmp/wt-$KV.log" 2>&1; then
               echo "::error::$KV 解包失败"
               cat "/tmp/wt-$KV.log"
               exit 1
@@ -1168,7 +1179,7 @@ jobs:
               cat "/tmp/wt-$KV.log"
               exit 1
             fi
-            echo "  [OK] $KV -> $(stat -c%s "$OUT") 字节"
+            echo "  [OK] $KV ($FAM) -> $(stat -c%s "$OUT") 字节"
             n=$((n + 1))
           done
           echo "[OK] $n 条载荷全部解包为 ELF"

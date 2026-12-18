@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <stdint.h>
+#include <zlib.h>
 
 #include "loader.h"
 #include "payload.h"
@@ -141,6 +142,15 @@ static int major_minor(const char *in, char *out, size_t cap)
 		return -1;
 	out[n] = 0;
 	return 0;
+}
+
+static int same_major_minor(const char *a, const char *b)
+{
+	char ma[8], mb[8];
+
+	return major_minor(a, ma, sizeof(ma)) == 0 &&
+	       major_minor(b, mb, sizeof(mb)) == 0 &&
+	       !strcmp(ma, mb);
 }
 
 static long patch_level(const char *in)
@@ -454,14 +464,42 @@ int QM_payload_extract(const char *dest)
 		return WPE_NO_MATCH;
 
 	hit = pick_payload(release, QM_payload_family);
+	if (hit && !same_major_minor(hit->kver, release)) {
+		/*
+		 * pick_payload 的最后一级会接受“同主版本、不同次版本”的包。
+		 * 若请求的 family 只匹配到这种包，而另一个 family 有同 major.minor
+		 * 的包，优先用后者，避免 vivo 专用 5.10 被当成 5.4 的载荷。
+		 */
+		const char *alt = (QM_payload_family && QM_payload_family[0]) ? "" : "vivo";
+		const struct QM_payload *alt_hit = pick_payload(release, alt);
+
+		if (alt_hit && same_major_minor(alt_hit->kver, release)) {
+			printf("\033[33m[!] %s 载荷只匹配到不同 minor, 改用 %s 载荷\033[0m\n",
+			       (QM_payload_family && QM_payload_family[0]) ? QM_payload_family : "通用",
+			       alt[0] ? "VIVO/iQOO 专用" : "通用");
+			hit = alt_hit;
+		}
+	}
+	if (!hit) {
+		const char *alt = (QM_payload_family && QM_payload_family[0]) ? "" : "vivo";
+
+		hit = pick_payload(release, alt);
+		if (hit)
+			printf("\033[33m[!] 没有匹配的 %s 载荷, 回退到 %s 载荷\033[0m\n",
+			       (QM_payload_family && QM_payload_family[0]) ? QM_payload_family : "通用",
+			       alt[0] ? "VIVO/iQOO 专用" : "通用");
+	}
 	if (!hit) {
 		char want[32];
 
 		if (major_minor(release, want, sizeof(want)) != 0)
 			snprintf(want, sizeof(want), "?");
-		printf("\033[31m[+] 没有 %s 的载荷, 可用: ", want);
+		printf("\033[31m[+] 没有 %s 的载荷 (family=%s), 可用: ", want,
+		       (QM_payload_family && QM_payload_family[0]) ? QM_payload_family : "通用");
 		for (i = 0; i < QM_payload_cnt; i++)
-			printf("%s ", QM_payloads[i].kver);
+			printf("%s(%s) ", QM_payloads[i].kver,
+			       (QM_payloads[i].family && QM_payloads[i].family[0])
+				       ? QM_payloads[i].family : "通用");
 		printf("\033[0m\n");
 		return WPE_NO_MATCH;
 	}
@@ -480,13 +518,12 @@ int QM_payload_extract(const char *dest)
 	memset(key, 0, sizeof(key));
 
 	/* 载荷在 mkpayload.py 里是「先 gzip 再 ChaCha20」，所以解完密得到的是
-	 * gzip 流，不是 ELF。这里先落盘成 .gz，用 toybox gzip 解开，再读回内存
-	 * 改 vermagic。ELF 校验必须放在解压之后，否则每条 gzip 载荷都会被拒。 */
+	 * gzip 流，不是 ELF。这里用 zlib 在进程内解压，不依赖设备的 toybox
+	 * gzip，也不写临时 .gz 文件。ELF 校验必须放在解压之后。 */
 	if (hit->osize && hit->size != hit->osize) {
-		char gz[512];
-		char cmd[600];
-		FILE *fp;
-		long sz;
+		unsigned char *out;
+		z_stream zs;
+		int zr;
 
 		if (plainlen < 2 || plain[0] != 0x1f || plain[1] != 0x8b) {
 			unsigned int a = plainlen > 0 ? plain[0] : 0;
@@ -499,48 +536,42 @@ int QM_payload_extract(const char *dest)
 			return WPE_BAD_SIZE;
 		}
 
-		snprintf(gz, sizeof(gz), "%s.gz", dest);
-		fp = fopen(gz, "wb");
-		if (!fp) {
-			printf("[+] 写 %s 失败: %s\n", gz, strerror(errno));
+		out = malloc(hit->osize);
+		if (!out) {
 			memset(plain, 0, plainlen);
 			free(plain);
 			return WPE_IO;
 		}
-		fwrite(plain, 1, plainlen, fp);
-		fclose(fp);
-		memset(plain, 0, plainlen);
-		free(plain);
-
-		snprintf(cmd, sizeof(cmd), "gzip -df '%s' 2>/dev/null", gz);
-		if (system(cmd) != 0) {
-			printf("[+] 解压失败 (需要 toybox gzip)\n");
-			return WPE_IO;
+		memset(&zs, 0, sizeof(zs));
+		zs.next_in = plain;
+		zs.avail_in = (uInt)plainlen;
+		zs.next_out = out;
+		zs.avail_out = (uInt)hit->osize;
+		zr = inflateInit2(&zs, 15 + 16);
+		if (zr == Z_OK) {
+			zr = inflate(&zs, Z_FINISH);
+			if (zr == Z_STREAM_END && zs.total_out == hit->osize) {
+				inflateEnd(&zs);
+				memset(plain, 0, plainlen);
+				free(plain);
+				plain = out;
+				plainlen = hit->osize;
+				out = NULL;
+			} else {
+				printf("[+] zlib 解压失败: zr=%d, out=%lu/%u\n",
+				       zr, (unsigned long)zs.total_out, hit->osize);
+				inflateEnd(&zs);
+			}
+		} else {
+			printf("[+] zlib 初始化失败: %d\n", zr);
 		}
-
-		fp = fopen(dest, "rb");
-		if (!fp)
-			return WPE_IO;
-		fseek(fp, 0, SEEK_END);
-		sz = ftell(fp);
-		fseek(fp, 0, SEEK_SET);
-		if (sz <= 0 || (unsigned int)sz != hit->osize) {
-			fclose(fp);
-			printf("[+] 解压后大小不符: %ld / %u\n", sz, hit->osize);
-			return WPE_IO;
-		}
-		plain = malloc((size_t)sz);
-		if (!plain) {
-			fclose(fp);
-			return WPE_IO;
-		}
-		if (fread(plain, 1, (size_t)sz, fp) != (size_t)sz) {
-			fclose(fp);
+		if (out) {
+			memset(out, 0, hit->osize);
+			free(out);
+			memset(plain, 0, plainlen);
 			free(plain);
 			return WPE_IO;
 		}
-		fclose(fp);
-		plainlen = (size_t)sz;
 	}
 
 	/* 到这里 plain 才是最终要 insmod 的 .ko，必须是 AArch64 ELF */
