@@ -603,11 +603,11 @@ static int krp_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 
 	*slot = 0;
 	if (!READ_ONCE(g_on) || !ur)
-		return 0;
+		return 1;
 	if (!chan_allowed(ur))
-		return 0;
+		return 1;
 	*slot = (u64)(uintptr_t)ur;   /* 返回时会话里 regs[0] 已是返回值，必须提前存 */
-	return 1;
+	return 0;
 }
 
 static int krp_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
