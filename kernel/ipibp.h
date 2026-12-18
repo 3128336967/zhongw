@@ -20,6 +20,21 @@
 #define IPIBP_BCR_BAS_ANY	(0u << 5)
 #define IPIBP_BCR_BAS_MATCH	(0x3u << 5)
 
+/* rsv != 0 时为 per-TID 模式：rsv=tid，ctl 高字节编码类型/长度 */
+#define IPIBP_TYPE_SHIFT	28
+#define IPIBP_TYPE_MASK		(0xFu << IPIBP_TYPE_SHIFT)
+#define IPIBP_TYPE_X		0u
+#define IPIBP_TYPE_R		1u
+#define IPIBP_TYPE_W		2u
+#define IPIBP_TYPE_RW		3u
+#define IPIBP_LEN_SHIFT		24
+#define IPIBP_LEN_MASK		(0xFu << IPIBP_LEN_SHIFT)
+#define IPIBP_LEN_DEFAULT	0u
+#define IPIBP_LEN_1		1u
+#define IPIBP_LEN_2		2u
+#define IPIBP_LEN_4		3u
+#define IPIBP_LEN_8		4u
+
 struct ipibp_req {
 	u32 action;
 	u32 slot;
@@ -41,5 +56,6 @@ int  ipibp_init(void);
 void ipibp_exit(void);
 long ipibp_control(void __user *uarg);
 void ipibp_ptrace_clear_all(void);
+void ipibp_tid_clear_all(void);
 
 #endif

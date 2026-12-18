@@ -44,6 +44,20 @@ struct QM_rt_hdr {
 #define IPIBP_BCR_E          (1u << 0)
 #define IPIBP_BCR_PMC        (0x2u << 1)
 #define IPIBP_BCR_BAS_MATCH  (0x3u << 5)
+/* per-TID 模式：rsv 作为 tid，ctl 高字节编码类型/长度；rsv=0 仍是旧全局模式 */
+#define IPIBP_TYPE_SHIFT     28
+#define IPIBP_TYPE_MASK      (0xFu << IPIBP_TYPE_SHIFT)
+#define IPIBP_TYPE_X         0u
+#define IPIBP_TYPE_R         1u
+#define IPIBP_TYPE_W         2u
+#define IPIBP_TYPE_RW        3u
+#define IPIBP_LEN_SHIFT      24
+#define IPIBP_LEN_MASK       (0xFu << IPIBP_LEN_SHIFT)
+#define IPIBP_LEN_DEFAULT    0u
+#define IPIBP_LEN_1          1u
+#define IPIBP_LEN_2          2u
+#define IPIBP_LEN_4          3u
+#define IPIBP_LEN_8          4u
 
 struct ipibp_req {
 	uint32_t action;
@@ -1561,6 +1575,47 @@ public:
 		return (int)xfer_impl(QM_OP_IPIBP, (uintptr_t)&r);
 	}
 
+	/*
+	 * per-TID 硬件断点/观察点：rsv=tid，ctl 高字节=type/len。
+	 * X 用 HW_BREAKPOINT_X；R/W/RW 是数据读/写/读写观察点。
+	 */
+	int ipibp_set_tid(uint32_t slot, uint32_t tid, uint64_t addr,
+			  uint32_t type = IPIBP_TYPE_X,
+			  uint32_t len = IPIBP_LEN_DEFAULT)
+	{
+		struct ipibp_req r;
+		memset(&r, 0, sizeof(r));
+		r.action = IPIBP_ACT_SET; r.slot = slot; r.addr = addr;
+		r.rsv = tid;
+		r.ctl = ((type & 0xFu) << IPIBP_TYPE_SHIFT) |
+			((len & 0xFu) << IPIBP_LEN_SHIFT);
+		return (int)xfer_impl(QM_OP_IPIBP, (uintptr_t)&r);
+	}
+
+	int ipibp_enable_tid(uint32_t slot, uint32_t tid)
+	{
+		struct ipibp_req r;
+		memset(&r, 0, sizeof(r));
+		r.action = IPIBP_ACT_ENABLE; r.slot = slot; r.rsv = tid;
+		return (int)xfer_impl(QM_OP_IPIBP, (uintptr_t)&r);
+	}
+
+	int ipibp_disable_tid(uint32_t slot, uint32_t tid)
+	{
+		struct ipibp_req r;
+		memset(&r, 0, sizeof(r));
+		r.action = IPIBP_ACT_DISABLE; r.slot = slot; r.rsv = tid;
+		return (int)xfer_impl(QM_OP_IPIBP, (uintptr_t)&r);
+	}
+
+	int ipibp_clear_tid(uint32_t tid)
+	{
+		struct ipibp_req r;
+		memset(&r, 0, sizeof(r));
+		r.action = IPIBP_ACT_CLEAR; r.rsv = tid;
+		return (int)xfer_impl(QM_OP_IPIBP, (uintptr_t)&r);
+	}
+
 	int ipibp_enable(uint32_t slot)
 	{
 		struct ipibp_req r;
@@ -1587,12 +1642,37 @@ public:
 
 	int ipibp_query(struct ipibp_stat *out)
 	{
-		struct ipibp_req r;
+		union {
+			struct ipibp_req req;
+			struct ipibp_stat st;
+		} u;
+		int ret;
 		if (!out)
 			return -1;
-		memset(&r, 0, sizeof(r));
-		r.action = IPIBP_ACT_QUERY;
-		return (int)xfer_impl(QM_OP_IPIBP, (uintptr_t)out);
+		memset(&u, 0, sizeof(u));
+		u.req.action = IPIBP_ACT_QUERY;
+		ret = (int)xfer_impl(QM_OP_IPIBP, (uintptr_t)&u);
+		if (ret == 0)
+			*out = u.st;
+		return ret;
+	}
+
+	int ipibp_query_tid(uint32_t tid, struct ipibp_stat *out)
+	{
+		union {
+			struct ipibp_req req;
+			struct ipibp_stat st;
+		} u;
+		int ret;
+		if (!out)
+			return -1;
+		memset(&u, 0, sizeof(u));
+		u.req.action = IPIBP_ACT_QUERY;
+		u.req.rsv = tid;
+		ret = (int)xfer_impl(QM_OP_IPIBP, (uintptr_t)&u);
+		if (ret == 0)
+			*out = u.st;
+		return ret;
 	}
 
 	int touch_status(struct touch_status *out)

@@ -28,9 +28,12 @@ static remap_pfn_range_fn g_remap_pfn_range = NULL;
 typedef unsigned long (*vm_mmap_fn)(struct file *, unsigned long, unsigned long,
 				    unsigned long, unsigned long, unsigned long);
 typedef struct vm_area_struct *(*find_vma_fn)(struct mm_struct *, unsigned long);
+typedef unsigned int (*handle_mm_fault_fn)(struct vm_area_struct *, unsigned long,
+					   unsigned int, struct pt_regs *);
 typedef int (*vm_munmap_fn)(unsigned long, size_t);
 static vm_mmap_fn g_vm_mmap = NULL;
 static find_vma_fn g_find_vma = NULL;
+static handle_mm_fault_fn g_handle_mm_fault = NULL;
 static vm_munmap_fn g_vm_munmap = NULL;
 typedef void (*free_vm_area_fn)(struct vm_struct *);
 typedef void (*vunmap_fn)(const void *);
@@ -203,6 +206,13 @@ struct vm_area_struct *QM_find_vma(struct mm_struct *mm, unsigned long addr)
 		return NULL;
 	return g_find_vma(mm, addr);
 }
+unsigned int QM_handle_mm_fault(struct vm_area_struct *vma, unsigned long addr,
+				unsigned int flags, struct pt_regs *regs)
+{
+	if (!g_handle_mm_fault)
+		return VM_FAULT_SIGBUS;
+	return g_handle_mm_fault(vma, addr, flags, regs);
+}
 int QM_vm_munmap(unsigned long start, size_t len)
 {
 	if (!g_vm_munmap)
@@ -325,6 +335,7 @@ int QM_sym_init(void)
 	g_remap_pfn_range = (remap_pfn_range_fn)QM_kprobe_resolve("remap_pfn_range");
 	g_vm_mmap = (vm_mmap_fn)QM_kprobe_resolve("vm_mmap");
 	g_find_vma = (find_vma_fn)QM_kprobe_resolve("find_vma");
+	g_handle_mm_fault = (handle_mm_fault_fn)QM_kprobe_resolve("handle_mm_fault");
 	g_vm_munmap = (vm_munmap_fn)QM_kprobe_resolve("vm_munmap");
 	g_free_vm_area = (free_vm_area_fn)QM_kprobe_resolve("free_vm_area");
 	g_vunmap = (vunmap_fn)QM_kprobe_resolve("vunmap");
@@ -376,6 +387,7 @@ void QM_sym_exit(void)
 	g_remap_pfn_range = NULL;
 	g_vm_mmap = NULL;
 	g_find_vma = NULL;
+	g_handle_mm_fault = NULL;
 	g_vm_munmap = NULL;
 	g_free_vm_area = NULL;
 	g_vunmap = NULL;

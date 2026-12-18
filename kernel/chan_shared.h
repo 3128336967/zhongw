@@ -6,7 +6,7 @@
  *
  * 与 ioctl / netlink / prctl 全部无关：
  *   1. 用户态在固定虚拟地址放一页请求结构（默认 0x2025827000）
- *   2. 内核用 get_user_pages_remote() 拿到该页并长期持有
+ *   2. 内核按目标 VMA/PTE 拿到该页并长期持有（COW 页先经 handle_mm_fault）
  *   3. 两个内核线程（连接线程 + 调度线程）按 comm 找进程、轮询标志位
  *   4. 请求：req->kernel=1 表示内核有活；内核处理完写 status，置 req->user=1
  *

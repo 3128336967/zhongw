@@ -31,6 +31,8 @@ unsigned long QM_vm_mmap(struct file *file, unsigned long addr,
 			   unsigned long len, unsigned long prot,
 			   unsigned long flag, unsigned long offset);
 struct vm_area_struct *QM_find_vma(struct mm_struct *mm, unsigned long addr);
+unsigned int QM_handle_mm_fault(struct vm_area_struct *vma, unsigned long addr,
+				unsigned int flags, struct pt_regs *regs);
 int QM_vm_munmap(unsigned long start, size_t len);
 void QM_free_vm_area(struct vm_struct *area);
 void QM_vunmap(const void *addr, struct vm_struct *area);

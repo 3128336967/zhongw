@@ -24,6 +24,7 @@ extern bool g_QM_unloading;
 #include "compat.h"
 #include "comm.h"
 #include "sym.h"
+#include "memory.h"
 #define ACE_PFX "[QM-ace] "
 static uint32_t g_ace_tgid;
 static u32 g_ace_feat = ACE_F_MASK;
@@ -596,7 +597,7 @@ int ace_get_pkgname(uint32_t pid, char *buf, size_t len)
 	struct mm_struct *mm;
 	unsigned long arg_start, arg_end;
 	char *kbuf;
-	int ret = 0, n;
+	int ret = 0;
 	size_t max;
 	if (!buf || !len)
 		return -EINVAL;
@@ -619,14 +620,18 @@ int ace_get_pkgname(uint32_t pid, char *buf, size_t len)
 		arg_start = mm->arg_start;
 		arg_end = mm->arg_end;
 		mmap_read_unlock(mm);
-		QM_mmput(mm);
 		if (arg_end > arg_start) {
 			size_t want = min((size_t)(arg_end - arg_start), max);
-			n = access_process_vm(task, arg_start, kbuf, want,
-					      FOLL_FORCE);
-			if (n > 0)
-				kbuf[min((size_t)n, max - 1)] = '\0';
+
+			/*
+			 * 不走 access_process_vm/FOLL_FORCE：直接按目标 mm 的
+			 * 页表做物理读，避免 PUBGM/ACE 内核侧对
+			 * access_process_vm 的监控；读失败时回落 task->comm。
+			 */
+			if (QM_read_process_va(mm, arg_start, kbuf, want))
+				kbuf[want] = '\0';
 		}
+		QM_mmput(mm);
 	}
 	if (kbuf[0] == '\0') {
 		size_t cl = min(max, (size_t)TASK_COMM_LEN);

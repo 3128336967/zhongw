@@ -64,8 +64,6 @@ void QM_pte_pin_write(struct QM_pte_pin *pin, unsigned long va,
 			pteval_t mask, pteval_t val);
 bool QM_read_process_va(struct mm_struct *mm, uintptr_t va, void *buf, size_t size);
 bool QM_write_process_va(struct mm_struct *mm, uintptr_t va, const void *buf, size_t size);
-int QM_patch_process_code(struct mm_struct *mm, unsigned long va,
-			    const void *buf, size_t len);
 unsigned long QM_map_exec_page_in(struct mm_struct *mm, unsigned long hint);
 int QM_unmap_in(struct mm_struct *mm, unsigned long addr, unsigned long len);
 void QM_flush_code(void *kaddr, size_t len);

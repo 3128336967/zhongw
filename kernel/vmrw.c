@@ -11,7 +11,7 @@
 
 #define VMRW_CHUNK	256UL
 
-/* 物理页直读：translate 成功且是 RAM 时走这条路，比 access_process_vm 快 */
+/* 物理页直读：translate 成功且是 RAM 时按线性映射直接访问 */
 static long vmrw_one_page_read(struct mm_struct *mm, u64 va, u8 *dst, size_t n)
 {
 	phys_addr_t pa;

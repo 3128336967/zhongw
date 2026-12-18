@@ -10,6 +10,10 @@
 #include <linux/ptrace.h>
 #include <linux/uio.h>
 #include <linux/pid.h>
+#include <linux/spinlock.h>
+#include <linux/mutex.h>
+#include <linux/perf_event.h>
+#include <linux/hw_breakpoint.h>
 #include <asm/sysreg.h>
 #include <asm/ptrace.h>
 #include "compat.h"
@@ -74,6 +78,20 @@ static struct ipibp_pt_ledger g_pt_ledgers[IPIBP_PT_LEDGERS];
 static bool g_pt_hook;
 static bool ptrace_hide = true;
 static int ipibp_hw_num(bool watch);
+
+struct ipibp_tid_slot {
+	u32 used;
+	u32 tid;
+	struct perf_event *ev;
+	u64 addr;
+	u32 ctl;
+	bool on;
+	atomic_t hits;
+	u64 last_pc;
+};
+
+static struct ipibp_tid_slot g_tid_slots[IPIBP_MAX_POINTS];
+static DEFINE_MUTEX(g_tid_lock);
 module_param(ptrace_hide, bool, 0644);
 MODULE_PARM_DESC(ptrace_hide,
 		 "1=对 ptrace 虚拟化 NT_ARM_HW_BREAK/WATCH 调试寄存器(默认)");
@@ -599,6 +617,275 @@ static struct kretprobe g_pt_krp = {
 	.maxactive = 64,
 };
 
+static struct task_struct *ipibp_get_task(u32 tid)
+{
+	struct pid *pid;
+	struct task_struct *task;
+
+	pid = find_get_pid((pid_t)tid);
+	if (!pid)
+		return NULL;
+	task = get_pid_task(pid, PIDTYPE_PID);
+	put_pid(pid);
+	return task;
+}
+
+static int ipibp_tid_parse(u32 ctl, u64 addr, u32 *bp_type, u64 *bp_len)
+{
+	u32 type = (ctl & IPIBP_TYPE_MASK) >> IPIBP_TYPE_SHIFT;
+	u32 code = (ctl & IPIBP_LEN_MASK) >> IPIBP_LEN_SHIFT;
+	u64 len;
+
+	switch (type) {
+	case IPIBP_TYPE_X:
+		*bp_type = HW_BREAKPOINT_X;
+		*bp_len = HW_BREAKPOINT_LEN_4;
+		return 0;
+	case IPIBP_TYPE_R:
+		*bp_type = HW_BREAKPOINT_R;
+		break;
+	case IPIBP_TYPE_W:
+		*bp_type = HW_BREAKPOINT_W;
+		break;
+	case IPIBP_TYPE_RW:
+		*bp_type = HW_BREAKPOINT_RW;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	switch (code) {
+	case IPIBP_LEN_1:
+		len = HW_BREAKPOINT_LEN_1;
+		break;
+	case IPIBP_LEN_2:
+		len = HW_BREAKPOINT_LEN_2;
+		break;
+	case IPIBP_LEN_4:
+		len = HW_BREAKPOINT_LEN_4;
+		break;
+	case IPIBP_LEN_8:
+		len = HW_BREAKPOINT_LEN_8;
+		break;
+	case IPIBP_LEN_DEFAULT:
+		if (!(addr & 7))
+			len = HW_BREAKPOINT_LEN_8;
+		else if (!(addr & 3))
+			len = HW_BREAKPOINT_LEN_4;
+		else if (!(addr & 1))
+			len = HW_BREAKPOINT_LEN_2;
+		else
+			len = HW_BREAKPOINT_LEN_1;
+		break;
+	default:
+		return -EINVAL;
+	}
+	*bp_len = len;
+	return 0;
+}
+
+static void ipibp_tid_hit(struct perf_event *event,
+			  struct perf_sample_data *data,
+			  struct pt_regs *regs)
+{
+	struct ipibp_tid_slot *s =
+		(struct ipibp_tid_slot *)event->overflow_handler_context;
+
+	(void)data;
+	if (!s || !regs)
+		return;
+	atomic_inc(&s->hits);
+	WRITE_ONCE(s->last_pc, instruction_pointer(regs));
+}
+
+static void ipibp_tid_clear_locked(struct ipibp_tid_slot *s)
+{
+	if (s->ev) {
+		QM_unregister_hw_breakpoint(s->ev);
+		s->ev = NULL;
+	}
+	memset(s, 0, sizeof(*s));
+}
+
+static int ipibp_tid_register_locked(struct ipibp_tid_slot *s)
+{
+	struct perf_event_attr attr;
+	struct perf_event *ev;
+	struct task_struct *task;
+	u32 bp_type;
+	u64 bp_len;
+	int r;
+
+	if (!s->used || !s->tid)
+		return -EINVAL;
+	if (s->ev)
+		return 0;
+	r = ipibp_tid_parse(s->ctl, s->addr, &bp_type, &bp_len);
+	if (r)
+		return r;
+	task = ipibp_get_task(s->tid);
+	if (!task)
+		return -ESRCH;
+	memset(&attr, 0, sizeof(attr));
+	attr.type = PERF_TYPE_BREAKPOINT;
+	attr.size = sizeof(attr);
+	attr.bp_type = bp_type;
+	attr.bp_addr = s->addr;
+	attr.bp_len = bp_len;
+	attr.sample_period = 1;
+	attr.wakeup_events = 1;
+	attr.exclude_kernel = 1;
+	attr.exclude_hv = 1;
+	ev = QM_register_user_hw_breakpoint(&attr, ipibp_tid_hit, s, task);
+	put_task_struct(task);
+	if (IS_ERR(ev))
+		return PTR_ERR(ev);
+	s->ev = ev;
+	s->on = true;
+	return 0;
+}
+
+static int ipibp_tid_set(struct ipibp_req *req)
+{
+	struct ipibp_tid_slot *s;
+	u32 bp_type;
+	u64 bp_len;
+	int r;
+
+	r = ipibp_tid_parse(req->ctl, req->addr, &bp_type, &bp_len);
+	if (r)
+		return r;
+	(void)bp_len;
+	if (req->slot >= IPIBP_MAX_POINTS ||
+	    req->slot >= ipibp_hw_num(bp_type != HW_BREAKPOINT_X))
+		return -EINVAL;
+	mutex_lock(&g_tid_lock);
+	s = &g_tid_slots[req->slot];
+	if (s->used)
+		ipibp_tid_clear_locked(s);
+	s->used = 1;
+	s->tid = req->rsv;
+	s->addr = req->addr;
+	s->ctl = req->ctl;
+	s->ev = NULL;
+	s->on = false;
+	atomic_set(&s->hits, 0);
+	s->last_pc = 0;
+	r = ipibp_tid_register_locked(s);
+	if (r) {
+		memset(s, 0, sizeof(*s));
+		mutex_unlock(&g_tid_lock);
+		return r;
+	}
+	mutex_unlock(&g_tid_lock);
+	return 0;
+}
+
+static int ipibp_tid_enable(struct ipibp_req *req)
+{
+	struct ipibp_tid_slot *s;
+	int r;
+
+	if (req->slot >= IPIBP_MAX_POINTS)
+		return -EINVAL;
+	mutex_lock(&g_tid_lock);
+	s = &g_tid_slots[req->slot];
+	if (!s->used || s->tid != req->rsv)
+		r = -ENOENT;
+	else
+		r = ipibp_tid_register_locked(s);
+	mutex_unlock(&g_tid_lock);
+	return r;
+}
+
+static int ipibp_tid_disable(struct ipibp_req *req)
+{
+	struct ipibp_tid_slot *s;
+
+	if (req->slot >= IPIBP_MAX_POINTS)
+		return -EINVAL;
+	mutex_lock(&g_tid_lock);
+	s = &g_tid_slots[req->slot];
+	if (!s->used || s->tid != req->rsv) {
+		mutex_unlock(&g_tid_lock);
+		return -ENOENT;
+	}
+	if (s->ev) {
+		QM_unregister_hw_breakpoint(s->ev);
+		s->ev = NULL;
+	}
+	s->on = false;
+	mutex_unlock(&g_tid_lock);
+	return 0;
+}
+
+static int ipibp_tid_clear(struct ipibp_req *req)
+{
+	int i;
+
+	mutex_lock(&g_tid_lock);
+	for (i = 0; i < IPIBP_MAX_POINTS; i++) {
+		if (g_tid_slots[i].used && g_tid_slots[i].tid == req->rsv)
+			ipibp_tid_clear_locked(&g_tid_slots[i]);
+	}
+	mutex_unlock(&g_tid_lock);
+	return 0;
+}
+
+static int ipibp_tid_query(struct ipibp_req *req, void __user *uarg)
+{
+	struct ipibp_stat st;
+	int i;
+
+	memset(&st, 0, sizeof(st));
+	st.online = num_online_cpus();
+	mutex_lock(&g_tid_lock);
+	for (i = 0; i < IPIBP_MAX_POINTS; i++) {
+		struct ipibp_tid_slot *s = &g_tid_slots[i];
+
+		if (!s->used || s->tid != req->rsv)
+			continue;
+		st.cnt++;
+		st.hits[i] = (u64)atomic_read(&s->hits);
+		st.pc[i] = READ_ONCE(s->last_pc);
+		st.enable[i] = (s->ev && s->on) ? 1 : 0;
+	}
+	mutex_unlock(&g_tid_lock);
+	if (copy_to_user(uarg, &st, sizeof(st)))
+		return -EFAULT;
+	return 0;
+}
+
+void ipibp_tid_clear_all(void)
+{
+	int i;
+
+	mutex_lock(&g_tid_lock);
+	for (i = 0; i < IPIBP_MAX_POINTS; i++) {
+		if (g_tid_slots[i].used)
+			ipibp_tid_clear_locked(&g_tid_slots[i]);
+	}
+	mutex_unlock(&g_tid_lock);
+}
+
+static long ipibp_tid_control(struct ipibp_req *req, void __user *uarg)
+{
+	switch (req->action) {
+	case IPIBP_ACT_SET:
+		return ipibp_tid_set(req);
+	case IPIBP_ACT_ENABLE:
+		return ipibp_tid_enable(req);
+	case IPIBP_ACT_DISABLE:
+		return ipibp_tid_disable(req);
+	case IPIBP_ACT_CLEAR:
+		return ipibp_tid_clear(req);
+	case IPIBP_ACT_QUERY:
+		return ipibp_tid_query(req, uarg);
+	default:
+		return -EINVAL;
+	}
+}
+
 long ipibp_control(void __user *uarg)
 {
 	struct ipibp_req req;
@@ -609,9 +896,13 @@ long ipibp_control(void __user *uarg)
 		return -EINVAL;
 	if (copy_from_user(&req, uarg, sizeof(req)))
 		return -EFAULT;
+	if (req.rsv)
+		return ipibp_tid_control(&req, uarg);
 
 	switch (req.action) {
 	case IPIBP_ACT_SET:
+		if (req.ctl & (IPIBP_TYPE_MASK | IPIBP_LEN_MASK))
+			return -EINVAL;
 		if (req.slot >= IPIBP_MAX_POINTS ||
 		    req.slot >= ipibp_hw_num(false))
 			return -EINVAL;
@@ -640,6 +931,7 @@ long ipibp_control(void __user *uarg)
 			g_pts[i].addr = 0;
 			(void)ipibp_program(i, false);
 		}
+		ipibp_tid_clear_all();
 		return 0;
 	case IPIBP_ACT_QUERY:
 		memset(&st, 0, sizeof(st));
@@ -664,6 +956,7 @@ int ipibp_init(void)
 {
 	memset(&g_pts, 0, sizeof(g_pts));
 	memset(g_pt_ledgers, 0, sizeof(g_pt_ledgers));
+	memset(g_tid_slots, 0, sizeof(g_tid_slots));
 
 	memset(&g_dbg_kp, 0, sizeof(g_dbg_kp));
 	g_dbg_kp.symbol_name = "do_debug_exception";
@@ -700,6 +993,7 @@ void ipibp_exit(void)
 		g_pt_hook = false;
 	}
 	ipibp_ptrace_clear_all();
+	ipibp_tid_clear_all();
 	if (g_dbg_kp.addr) {
 		unregister_kprobe(&g_dbg_kp);
 		g_dbg_kp.addr = NULL;

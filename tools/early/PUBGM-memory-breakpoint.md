@@ -41,22 +41,27 @@
   `translate_linear_address()`，并走线性映射。
 - 读/写前检查 `QM_pa_is_user_data` / `QM_pa_may_write`，避免页表页、
   reserved 页和不可写页。
+- 写路径增加 COW 处理：`__write_mm` 对 `VM_WRITE && !VM_SHARED` 且 PTE
+  仍是只读的页调用 `handle_mm_fault(FAULT_FLAG_WRITE)` 完成内核原生写时
+  复制，再按新 PTE 物理直写；不经过 `get_user_pages_remote`。`chan_shared`
+  的共享页 pin 改为同样的 `handle_mm_fault` + PTE `get_page()` 路径。
 
 ### 1.3 仍未覆盖的内存面
 
-- **COW / 文件页共享**：当前 `__write_mm` 直接写物理页，不主动做 COW
-  私有化；写游戏 `r-x` 代码页时会改写 page cache 的共享页（不是只改目标
-  进程私有副本），其他映射者/文件缓存可见。完整方案需要为只读私有映射
-  建立私有副本、复制内容、替换目标 PTE，再写；不能只靠“物理直写”。
-- **`get_user_pages_remote`**：`pagehook` 的影子页和 `chan_shared` 的共享页
-  路径仍使用 GUP；如果反作弊内核侧 hook GUP，这是独立于
-  `process_vm_readv` 的侧信道。
+- **COW / 文件页共享**：`__write_mm` 现在对可写私有映射的只读 PTE 先走
+  `handle_mm_fault(FAULT_FLAG_WRITE)` COW。**只读 VMA 的代码/rodata 仍
+  直接写物理页**（不经 COW），会改 file-backed page cache；需要私有副本
+  时只能走 `ptedbg`/PTE 断点或额外实现只读映射的私有页替换，当前尚未做。
+- **`get_user_pages_remote`**：QM 核心内存路径、`chan_shared`、`ace` 包名
+  读、`pagehook`、`QM_shadow_attach` 已不再使用 GUP；`QM_patch_process_code`
+  已删除。`handle_mm_fault` 仅用于 COW，不经过 GUP。反作弊若 hook
+  `handle_mm_fault` 或 `get_user_pages`，仍需真机验证。
 - **`ghost` 的 VMA**：`QM_map_exec_page_in()` 仍通过 `vm_mmap` 建立 VMA；
   `/proc/self/maps` 能看到。QM 的 `ptedbg` 主路径使用内核模拟器，不依赖
   user trampoline；但若使用 `ghost` 做用户态跳板，它不是 VMA-less 幽灵内存。
-- **`ace.c` 的 `access_process_vm`**：仅用于读目标进程 `arg_start` 处的
-  命令行来取包名，不是游戏数据读写，但仍是内核访问路径；后续可改为目标
-  mm 物理读。
+- **`ace.c` 的包名读取**：原先用 `access_process_vm(task, arg_start, ...,
+  FOLL_FORCE)` 读目标命令行；本轮已改为 `QM_read_process_va(mm, arg_start,
+  ...)` 的目标 mm 物理读路径，不再调用 `access_process_vm`。
 - **自读/自写路径**：目标与当前进程相同时走 `QM_self_read/write()` 的
   `copy_from_user`/`copy_to_user`，不是物理页路径。
 - **内存 CRC/完整性校验**：反作弊可以对自己的 `.text` 或关键数据做哈希，
@@ -104,14 +109,27 @@
   `ID_AA64DFR0_EL1.BRPs` / `WRPs` 读取物理上限并拒绝越界槽位，避免写到
   未实现的调试寄存器。`IPIBP_MAX_POINTS=16` 保留 ABI，但实际槽位以硬件
   上限为准。
+- **per-TID/perf 新路径（rsv != 0）**：保留旧的全局 `rsv=0` 模式，同时
+  新增按目标 TID 的硬件断点/观察点：
+  - 请求字段 `rsv=tid`，`ctl` 高字节编码类型 `X/R/W/RW` 与长度
+    `1/2/4/8`；使用 `register_user_hw_breakpoint` + 自定义 perf overflow
+    handler，不再写全 CPU 原始调试寄存器；
+  - 命中只记录 `hits/last_pc`，不走 `ptrace_hbptriggered`，不会给目标线程
+    注入 SIGTRAP；
+  - `IPIBP` 的 `X` 用于执行断点，`R/W/RW` 用于内存读/写/读写观察点。
+  - 目标退出、解绑、模块卸载时统一注销；全局 `IPIBP` 槽位数仍受
+    BRPs/WRPs 限制。
+  - 用户头文件新增 `ipibp_set_tid/enable_tid/disable_tid/clear_tid/
+    query_tid`；并修复旧 `ipibp_query()` 把输出缓冲区当请求缓冲区传递的
+    ABI 错误（改用 req/stat union）。
 
 ### 2.3 仍未处理
 
-- 当前 `IPIBP` 的物理断点仍是**全 CPU 原始调试寄存器**，不是
-  `register_user_hw_breakpoint` 的 per-TID `perf_event`。账本只隐藏
-  `ptrace` 读到的虚拟状态；`IPIBP` 命中时仍会走原生 `do_debug_exception`，
-  目标线程可能收到 `SIGTRAP`。真正完整方案需要把 QM 的执行/读/写断点
-  改为 per-TID `perf_event` + 自定义 overflow handler，并配合本账本。
+- 旧全局 `IPIBP`（`rsv=0`）仍走全 CPU 原始调试寄存器，命中时仍会走原生
+  `do_debug_exception` 并可能给目标线程 SIGTRAP；新的 per-TID 模式
+  （`rsv=tid`）已改用 `register_user_hw_breakpoint`，执行/读/写观察点都
+  不再使用原始调试寄存器。PUBGM 场景应优先使用 per-TID 模式；旧全局限定
+  只保留兼容。
 - `perf_event_open` 的槽位竞争：如果 QM 的硬件断点占满物理槽位，反作弊
   自己的 `perf_event_open` 可能失败；这需要 QM 限制自身槽位或让
   `perf` 测试走虚拟路径。
@@ -126,7 +144,7 @@
 - 代码修改通过 13 个内核版本编译目标、flasher 及主机内存解包自检后才会
   作为新产物交付；当前运行时验证仍受无 Android 实机 insmod 环境限制。
 - 发布前应至少真机验证：PUBGM 启动/对局中读内存、对关键函数下 `ptedbg`
-  执行断点、`IPIBP` 命中是否出现 SIGTRAP、反作弊五步检查与
+  执行断点、per-TID IPIBP 执行/读/写观察点命中与 SIGTRAP/反作弊五步检查、
   `/proc/maps`、`/proc/inte_*` 行为。
 - 公开资料：
   - https://bbs.kanxue.com/thread-290718-1.htm （ptrace 硬件断点五步查房、

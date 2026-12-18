@@ -14,6 +14,11 @@
 #include <linux/version.h>
 #include <linux/pid.h>
 #include <linux/rcupdate.h>
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 8, 0)
+#include <linux/pgtable.h>
+#else
+#include <asm/pgtable.h>
+#endif
 
 #include "chan_shared.h"
 
@@ -31,22 +36,45 @@ extern int hide_process(pid_t pid);
 #include "sym.h"
 
 /*
- * 设备适配：get_user_pages_remote 在 5.10..6.18 之间改过签名，
- * 这里按内核版本分支（与参考实现一致的思路）。
- *   5.10 ~ 6.4 : (mm, start, nr, gup_flags, pages, vmas, locked)
- *   6.5  ~     : 去掉最后的 locked 参数
+ * 共享页 pin：先按目标 VMA/PTE 检查，必要时用 handle_mm_fault() 完成
+ * 私有可写映射的 COW，再通过 PTE 取 page + get_page()。不使用
+ * get_user_pages_remote()，避免反作弊内核侧对 GUP 的监控。
  */
 static int chan_pin_page(struct mm_struct *mm, unsigned long va,
 			 struct page **page)
 {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 5, 0)
-	int n = get_user_pages_remote(mm, va, 1, FOLL_WRITE, page, NULL);
-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
-	int n = get_user_pages_remote(mm, va, 1, FOLL_WRITE, page, NULL, NULL);
-#else
-	int n = get_user_pages_remote(NULL, mm, va, 1, FOLL_WRITE, page, NULL, NULL);
-#endif
-	return n == 1 ? 0 : (n < 0 ? n : -EFAULT);
+	struct vm_area_struct *vma;
+	struct page *p;
+	u64 pte;
+	int err;
+
+	vma = QM_find_vma(mm, va);
+	if (!vma || va < vma->vm_start || va >= vma->vm_end)
+		return -EFAULT;
+	if (!(vma->vm_flags & VM_WRITE))
+		return -EFAULT;
+	pte = QM_pte_read_cached(mm, va, &err);
+	if (err || !pte || !(pte & 1))
+		return -EFAULT;
+	if (!pte_write(__pte(pte)) && !(vma->vm_flags & VM_SHARED)) {
+		unsigned int ret;
+
+		if (in_atomic() || irqs_disabled())
+			return -EFAULT;
+		ret = QM_handle_mm_fault(vma, va, FAULT_FLAG_WRITE, NULL);
+		if (ret & VM_FAULT_ERROR)
+			return -EFAULT;
+		QM_tr_cache_purge();
+		pte = QM_pte_read_cached(mm, va, &err);
+		if (err || !pte || !(pte & 1))
+			return -EFAULT;
+	}
+	p = pfn_to_page(pte_pfn(__pte(pte)));
+	if (!p || PageCompound(p))
+		return -EFAULT;
+	get_page(p);
+	*page = p;
+	return 0;
 }
 
 static void chan_unpin_page(struct page *page)

@@ -723,26 +723,6 @@ void QM_flush_kernel_code(void *kaddr, size_t len)
 	asm volatile("dsb ish" : : : "memory");
 	asm volatile("isb" : : : "memory");
 }
-int QM_patch_process_code(struct mm_struct *mm, unsigned long va,
-			    const void *buf, size_t len)
-{
-	struct page *page = NULL;
-	unsigned long off = va & (PAGE_SIZE - 1);
-	void *k;
-	long got;
-	if (!mm || !buf || !len || off + len > PAGE_SIZE)
-		return -EINVAL;
-	got = kh_get_user_pages_remote(mm, va & PAGE_MASK, 1, FOLL_WRITE, &page);
-	if (got != 1 || !page)
-		return got < 0 ? (int)got : -EFAULT;
-	k = kmap_local_page(page);
-	memcpy((u8 *)k + off, buf, len);
-	QM_flush_code_range((u8 *)k + off, len);
-	kunmap_local(k);
-	set_page_dirty_lock(page);
-	kh_put_page(page);
-	return 0;
-}
 struct QM_remote_map_req {
 	struct work_struct work;
 	struct completion done;
@@ -890,9 +870,9 @@ void QM_flush_code(void *kaddr, size_t len)
 int QM_shadow_attach(struct mm_struct *mm, unsigned long va, struct QM_shadow *sh)
 {
 	struct page *sp;
+	struct page *op;
 	pteval_t old, new;
 	void *src;
-	long got;
 	if (!mm || !sh)
 		return -EINVAL;
 	memset(sh, 0, sizeof(*sh));
@@ -903,11 +883,17 @@ int QM_shadow_attach(struct mm_struct *mm, unsigned long va, struct QM_shadow *s
 		QM_pte_unpin(&sh->pin);
 		return -EOPNOTSUPP;
 	}
-	got = kh_get_user_pages_remote(mm, va & PAGE_MASK, 1, 0, &sh->orig);
-	if (got != 1 || !sh->orig) {
+	if (!(old & 1)) {
 		QM_pte_unpin(&sh->pin);
-		return got < 0 ? (int)got : -EFAULT;
+		return -EFAULT;
 	}
+	op = pfn_to_page(pte_pfn(__pte(old)));
+	if (!op || PageCompound(op)) {
+		QM_pte_unpin(&sh->pin);
+		return -EOPNOTSUPP;
+	}
+	get_page(op);
+	sh->orig = op;
 	sp = alloc_page(GFP_KERNEL | __GFP_ZERO);
 	if (!sp) {
 		kh_put_page(sh->orig);
@@ -1377,21 +1363,51 @@ static bool __read_mm(struct mm_struct *mm, uintptr_t addr, void __user *buffer,
 		kh_mmap_read_unlock(mm);
 	return size == 0;
 }
+/*
+ * 对可写私有映射的 COW 页走内核自己的 handle_mm_fault() 完成写时复制。
+ * 这样不依赖 get_user_pages/FOLL_WRITE，也不会把 file-backed 页的共享
+ * page cache 直接改掉；随后再按新的 PTE 走物理直写。
+ */
+static bool QM_cow_break(struct mm_struct *mm, uintptr_t addr)
+{
+	struct vm_area_struct *vma;
+	u64 pte;
+	unsigned int ret;
+	int err;
+
+	if (in_atomic() || irqs_disabled())
+		return false;
+	vma = QM_find_vma(mm, addr);
+	if (!vma)
+		return false;
+	if (!(vma->vm_flags & VM_WRITE) || (vma->vm_flags & VM_SHARED))
+		return false;
+	pte = QM_pte_read_cached(mm, addr, &err);
+	if (err || !pte || !(pte & 1))
+		return false;
+	if (pte_write(__pte(pte)))
+		return false;
+	ret = QM_handle_mm_fault(vma, addr, FAULT_FLAG_WRITE, NULL);
+	if (ret & VM_FAULT_ERROR)
+		return false;
+	QM_tr_cache_purge();
+	return true;
+}
 static bool __write_mm(struct mm_struct *mm, uintptr_t addr, const void __user *buffer, size_t size, int mode)
 {
-	bool skip_lock;
+	bool skip_lock = false;
 
 	if (!mm || !buffer || !size)
 		return false;
 	if (addr + size < addr)
 		return false;
-	skip_lock = (mode == MODE_FAST) && QM_tr_range_cached(addr, size);
 	if (!skip_lock)
 		kh_mmap_read_lock(mm);
 	while (size > 0)
 	{
 		phys_addr_t pa;
 		size_t chunk;
+		(void)QM_cow_break(mm, addr);
 		pa = translate_linear_address(mm, addr);
 		if (!pa) {
 			QM_xfer_note(2, addr, 0, size, -ENOENT);
