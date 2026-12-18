@@ -131,8 +131,13 @@ static int pt_sync_handler(struct kprobe *kp, struct pt_regs *kregs)
 		goto out;
 
 	fp = kmalloc(sizeof(*fp), GFP_ATOMIC);
-	if (!fp)
+	if (!fp) {
+		/* 无法在异常上下文分配模拟器现场：先恢复原 PTE，交回原生处理 */
+		if (s->pin.valid)
+			QM_pte_pin_write(&s->pin, (unsigned long)s->st.va,
+					 ~(pteval_t)0, s->orig);
 		goto out;
+	}
 	read_all_q_regs(fp);
 
 	{

@@ -68,6 +68,7 @@ static struct kprobe kp_filldir[HIDE_MAX_PROBES];
 static int kp_filldir_n;
 static struct kprobe kp_proc_lookup;
 static int kp_proc_lookup_reg;
+static int hide_gd_n;
 u64 g_QM_hide_hits;
 u64 g_QM_hide_calls;
 u64 g_QM_hide_entry;
@@ -302,7 +303,6 @@ struct hide_gd_args {
 };
 #define HIDE_GD_MAX 3
 static struct kretprobe hide_gd_krp[HIDE_GD_MAX];
-static int hide_gd_n;
 static bool hide_kernel_ptr(const void *p)
 {
 	return (unsigned long)p >= 0xffff000000000000UL;
@@ -734,7 +734,7 @@ static int qm_cgroup_seqfile_show_pre(struct kprobe *p, struct pt_regs *regs)
 	if (!seq || !arg)
 		return 0;
 	cft = seq_cft(seq);
-	if (!cft || !cft->name)
+	if (!cft)
 		return 0;
 	name = cft->name;
 	if (strcmp(name, "cgroup.procs") && strcmp(name, "tasks") &&
