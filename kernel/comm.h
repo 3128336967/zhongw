@@ -338,7 +338,7 @@ typedef struct _PARAS_STATE
 typedef struct _PT_REQUEST
 {
 	int32_t  tgid;
-	uint32_t kind;   /* 1=读 2=写 4=执行 */
+	uint32_t kind;   /* 1=读(暂不支持) 2=写(暂不支持) 4=执行 */
 	uint64_t va;
 	uint64_t len;
 } PT_REQUEST, *PPT_REQUEST;

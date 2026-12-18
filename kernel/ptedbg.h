@@ -2,17 +2,17 @@
 #define _PTEDBG_H_
 
 /*
- * DPTDBG 双页表断点（移植自 lsnbm/Linux-android-arm64 的 arm64_ptedbg）
+ * PTE 执行断点（移植自 lsnbm/Linux-android-arm64 的 arm64_ptedbg）
  *
- * 参考实现的做法：把目标页的 PTE 换成一张"影子页"，用页表级异常捕获访问，
- * 再用完整的 ARM64 软件模拟器把被拦下的那条指令执行掉，从而对目标完全透明。
+ * 把目标页的 UXN 置位，用 EL0 同步异常拦截取指，再由 arm64_decode +
+ * arm64_emulate 成批重放指令，对目标进程透明。该机制需要完整模拟器
+ * （QM_FULL_EMU=1）和 Q0-Q31 FP/SIMD 现场，非完整模式会直接返回
+ * -EOPNOTSUPP，不再安装“命中一次就失效”的 PTE。
  *
- * 两种模式：
- *   默认（QM_FULL_EMU=0）：命中后临时恢复原 PTE 放行，交原生异常处理完成，
- *       只做命中记录 —— 任何内核/工具链都能编过。
- *   完整模式（QM_FULL_EMU=1）：用移植来的 arm64_decode + arm64_emulate
- *       取指、解码、执行，改写现场并推进 PC，对目标完全透明；
- *       该模式需要 FP/SIMD 汇编（Q0-Q31），必须同时去掉 -mgeneral-regs-only。
+ * 读/写断点无法用 PTE 安全表达：写保护会拦住 EL1 模拟器自己的 store，
+ * 读保护必须清 PTE_USER 并改变 LDTR/STTR 语义。因此目前只支持
+ * QM_PT_X，QM_PT_READ/QM_PT_WRITE 返回 -EOPNOTSUPP；数据断点请使用
+ * IPIBP 硬件断点。保留枚举值是为了不破坏已有请求 ABI。
  */
 
 #include <linux/types.h>

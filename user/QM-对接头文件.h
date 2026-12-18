@@ -1406,7 +1406,7 @@ public:
 	/* ---- 双页表断点 ---- */
 	struct pt_request {
 		int32_t  tgid;
-		uint32_t kind;	/* 1=读 2=写 4=执行 */
+		uint32_t kind;	/* 1=读(暂不支持) 2=写(暂不支持) 4=执行 */
 		uint64_t va;
 		uint64_t len;
 	};
