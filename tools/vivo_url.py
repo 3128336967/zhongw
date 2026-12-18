@@ -12,6 +12,8 @@ import csv
 import json
 import os
 import sys
+import time
+import urllib.error
 import urllib.request
 
 API = 'https://opensource.vivo.com/api/project/getPubSourceDownloadUrl'
@@ -27,12 +29,21 @@ def fetch(psid):
             'User-Agent': 'Mozilla/5.0',
         },
     )
-    with urllib.request.urlopen(req, timeout=60) as r:
-        d = json.loads(r.read().decode('utf-8', 'replace'))
-    url = d.get('data')
-    if not url:
-        raise SystemExit('psid=%s 取不到链接: %s' % (psid, d.get('msg')))
-    return url
+    last = None
+    for attempt in range(5):
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                d = json.loads(r.read().decode('utf-8', 'replace'))
+            url = d.get('data')
+            if not url:
+                raise SystemExit('psid=%s 取不到链接: %s' %
+                                 (psid, d.get('msg')))
+            return url
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+            last = e
+            if attempt < 4:
+                time.sleep(5 * (attempt + 1))
+    raise SystemExit('psid=%s 取不到链接(重试后): %s' % (psid, last))
 
 
 def main(argv):
