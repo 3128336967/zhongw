@@ -3,6 +3,7 @@
 #include <linux/slab.h>
 #include <linux/mm.h>
 #include <linux/sched/mm.h>
+#include <linux/fs.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
@@ -11,6 +12,7 @@
 #include "ghost.h"
 #include "memory.h"
 #include "resolve.h"
+#include "sym.h"
 #include "ext/arm64_ghost/arm64_ghost_region.h"
 
 int (*qm_p4d_alloc)(struct mm_struct *, pgd_t *, unsigned long);
@@ -228,4 +230,38 @@ int QM_ghost_exit_all(void)
 		}
 	}
 	return n;
+}
+
+bool QM_ghost_filter_pagemap(struct mm_struct *mm, void __user *buf,
+			     loff_t pos, size_t len)
+{
+	int i;
+	bool hit = false;
+	u64 zero = 0;
+
+	if (!mm || !buf || !len || pos < 0)
+		return false;
+	if (!mutex_trylock(&g_ghost_lock))
+		return false;
+	for (i = 0; i < QM_GHOST_MAX; i++) {
+		struct QM_ghost_ent *e = &g_ghost[i];
+		unsigned int j;
+
+		if (!e->used || e->region.mm != mm)
+			continue;
+		for (j = 0; j < e->region.page_count; j++) {
+			u64 va = e->region.user_va + (u64)j * PAGE_SIZE;
+			u64 off = (va >> PAGE_SHIFT) * 8;
+
+			if (off < (u64)pos ||
+			    off + 8 > (u64)pos + (u64)len)
+				continue;
+			if (QM_copy_to_user_nofault(
+				    (char __user *)buf + (off - (u64)pos),
+				    &zero, 8) == 0)
+				hit = true;
+		}
+	}
+	mutex_unlock(&g_ghost_lock);
+	return hit;
 }

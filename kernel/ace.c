@@ -25,6 +25,7 @@ extern bool g_QM_unloading;
 #include "comm.h"
 #include "sym.h"
 #include "memory.h"
+#include "ghost.h"
 #define ACE_PFX "[QM-ace] "
 static uint32_t g_ace_tgid;
 static u32 g_ace_feat = ACE_F_MASK;
@@ -351,6 +352,47 @@ static noinline int ace_smaps_pre(struct kprobe *kp, struct pt_regs *regs)
 static struct kprobe ace_smaps_kp = {
 	.symbol_name = "show_smap",
 	.pre_handler = ace_smaps_pre,
+};
+struct ace_pagemap_arg {
+	char __user *buf;
+	size_t count;
+	loff_t pos;
+	struct mm_struct *mm;
+};
+static noinline int ace_pagemap_entry(struct kretprobe_instance *ri,
+				      struct pt_regs *regs)
+{
+	struct ace_pagemap_arg *a = (struct ace_pagemap_arg *)ri->data;
+	struct file *file = (struct file *)regs->regs[0];
+
+	a->buf = (char __user *)regs->regs[1];
+	a->count = (size_t)regs->regs[2];
+	a->pos = regs->regs[3] ? *(loff_t *)regs->regs[3] : 0;
+	a->mm = file ? file->private_data : NULL;
+	return 0;
+}
+static noinline int ace_pagemap_ret(struct kretprobe_instance *ri,
+				    struct pt_regs *regs)
+{
+	struct ace_pagemap_arg *a = (struct ace_pagemap_arg *)ri->data;
+	long ret = (long)regs->regs[0];
+
+	if (READ_ONCE(g_QM_unloading))
+		return 0;
+	if (ret <= 0 || !a->mm || !a->buf)
+		return 0;
+	if (!ace_feat(ACE_F_MAPS))
+		return 0;
+	if (QM_ghost_filter_pagemap(a->mm, a->buf, a->pos, (size_t)ret))
+		atomic64_inc(&g_ace_maps_drop);
+	return 0;
+}
+static struct kretprobe ace_pagemap_krp = {
+	.kp.symbol_name = "pagemap_read",
+	.entry_handler = ace_pagemap_entry,
+	.handler = ace_pagemap_ret,
+	.data_size = sizeof(struct ace_pagemap_arg),
+	.maxactive = 32,
 };
 static noinline bool ace_fd_dir_hit(const struct pt_regs *regs)
 {
@@ -728,6 +770,9 @@ int ace_init(void)
 	r = register_kprobe(&ace_smaps_kp);
 	if (r)
 		pr_warn(ACE_PFX "show_smap probe failed: %d\n", r);
+	r = register_kretprobe(&ace_pagemap_krp);
+	if (r)
+		pr_warn(ACE_PFX "pagemap_read probe failed: %d\n", r);
 	r = register_kprobe(&ace_fd_kp);
 	if (r)
 		pr_warn(ACE_PFX "do_sys_openat2(fd) probe failed: %d\n", r);
@@ -743,6 +788,7 @@ void ace_exit(void)
 	if (ace_prop_kp.addr)         unregister_kprobe(&ace_prop_kp);
 	if (ace_fd_kp.addr)           unregister_kprobe(&ace_fd_kp);
 	if (ace_smaps_kp.addr)        unregister_kprobe(&ace_smaps_kp);
+	if (ace_pagemap_krp.kp.addr)  unregister_kretprobe(&ace_pagemap_krp);
 	if (ace_status_krp.kp.addr)   unregister_kretprobe(&ace_status_krp);
 	if (ace_connect_kp.addr)      unregister_kprobe(&ace_connect_kp);
 	if (ace_comm_kp.addr)         unregister_kprobe(&ace_comm_kp);

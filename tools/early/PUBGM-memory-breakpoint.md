@@ -72,9 +72,12 @@
   - `/proc/<pid>/maps`、`smaps`、`numa_maps`、`find_vma()`、`mincore()`
     看不到该区域；
   - 销毁时只清仍指向本模块物理页的 PTE，再刷新 TLB、释放页、mmput；
-  - `/proc/<pid>/pagemap` 和直接检查页表仍能看到 present PTE（参考实现
-    本身也如此）；页表安装到 VMA 空洞后，目标进程未来 `mmap` 仍可能复用到
-    该空洞，需由上层避免/重新检查；
+  - ACE 对 `pagemap_read` 加 kretprobe：读目标 mm 的 `/proc/<pid>/pagemap`
+    时，把 ghost 页对应的 8 字节项清零（ACE_F_MAPS 开启且符号可解析时），
+    因此 pagemap 看不到 ghost 页的 present/PFN；
+  - 直接检查页表（另一个内核模块/页表遍历）仍能看到 present PTE；
+    页表安装到 VMA 空洞后，目标进程未来 `mmap` 仍可能复用到该空洞，需由
+    上层避免/重新检查；
   - `ptedbg` 主路径使用内核模拟器，不依赖 user trampoline。
 - **`ace.c` 的包名读取**：原先用 `access_process_vm(task, arg_start, ...,
   FOLL_FORCE)` 读目标命令行；本轮已改为 `QM_read_process_va(mm, arg_start,

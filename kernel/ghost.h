@@ -12,6 +12,8 @@
 
 #include <linux/types.h>
 
+struct mm_struct;
+
 #define QM_GHOST_MAX_SIZE (16UL << 20)
 
 struct QM_ghost_info {
@@ -29,6 +31,13 @@ int  QM_ghost_reserve(pid_t tgid, u64 size, u64 near, u64 *base_out);
 int  QM_ghost_write(u64 base, const void *data, size_t size);
 /* 把影子区里的代码入口记下来，供上层跳转用 */
 int  QM_ghost_info(pid_t tgid, struct QM_ghost_info *out);
+/*
+ * ACE /proc/<pid>/pagemap 过滤：
+ * 把 buf 中属于该 mm ghost 页的 8 字节 pagemap 项清零。
+ * 可在 kretprobe 的原子上下文调用（内部 mutex_trylock + nofault 拷贝）。
+ */
+bool QM_ghost_filter_pagemap(struct mm_struct *mm, void __user *buf,
+			     loff_t pos, size_t len);
 /* 释放 */
 int  QM_ghost_destroy(pid_t tgid);
 int  QM_ghost_exit_all(void);
