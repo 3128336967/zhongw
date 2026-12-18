@@ -1364,11 +1364,17 @@ static bool __read_mm(struct mm_struct *mm, uintptr_t addr, void __user *buffer,
 	return size == 0;
 }
 /*
- * 对可写私有映射的 COW 页走内核自己的 handle_mm_fault() 完成写时复制。
- * 这样不依赖 get_user_pages/FOLL_WRITE，也不会把 file-backed 页的共享
- * page cache 直接改掉；随后再按新的 PTE 走物理直写。
+ * 对私有映射的只读 PTE 走内核自己的 handle_mm_fault() 完成写时复制。
+ * handle_mm_fault() 本身不做 do_user_addr_fault() 的 VM_WRITE 权限检查，
+ * 和 GUP 的 FOLL_FORCE 路径一样可以在只读私有 VMA 上 COW；新页是否可写
+ * 仍由 maybe_mkwrite(vma) 按 VMA 权限决定，只读代码页的 PTE 仍保持只读。
+ * 这样 file-backed 代码/rodata 页不会被直接改 page cache；随后按新 PTE
+ * 物理直写。共享映射和只读匿名映射（本来就是私有页）不走这里。
+ *
+ * 返回值：1 已 COW；0 不需要/无法判断 COW；-1 必须 COW 但失败，调用方
+ * 不能退回直接物理写，否则仍会改共享页。
  */
-static bool QM_cow_break(struct mm_struct *mm, uintptr_t addr)
+static int QM_cow_break(struct mm_struct *mm, uintptr_t addr)
 {
 	struct vm_area_struct *vma;
 	u64 pte;
@@ -1376,23 +1382,25 @@ static bool QM_cow_break(struct mm_struct *mm, uintptr_t addr)
 	int err;
 
 	if (in_atomic() || irqs_disabled())
-		return false;
+		return 0;
 	vma = QM_find_vma(mm, addr);
 	if (!vma)
-		return false;
-	if (!(vma->vm_flags & VM_WRITE) || (vma->vm_flags & VM_SHARED))
-		return false;
+		return 0;
+	if (vma->vm_flags & VM_SHARED)
+		return 0;
+	if (!(vma->vm_flags & VM_WRITE) && !vma->vm_file)
+		return 0;
 	pte = QM_pte_read_cached(mm, addr, &err);
 	if (err || !pte || !(pte & 1))
-		return false;
+		return 0;
 	if (pte_write(__pte(pte)))
-		return false;
+		return 0;
 	ret = QM_handle_mm_fault(vma, addr,
 				 FAULT_FLAG_WRITE | FAULT_FLAG_REMOTE, NULL);
 	if (ret & VM_FAULT_ERROR)
-		return false;
+		return -1;
 	QM_tr_cache_purge();
-	return true;
+	return 1;
 }
 static bool __write_mm(struct mm_struct *mm, uintptr_t addr, const void __user *buffer, size_t size, int mode)
 {
@@ -1408,7 +1416,12 @@ static bool __write_mm(struct mm_struct *mm, uintptr_t addr, const void __user *
 	{
 		phys_addr_t pa;
 		size_t chunk;
-		(void)QM_cow_break(mm, addr);
+		struct vm_area_struct *vma;
+		bool exec_page;
+		if (QM_cow_break(mm, addr) < 0) {
+			QM_xfer_note(2, addr, 0, size, -EFAULT);
+			break;
+		}
 		pa = translate_linear_address(mm, addr);
 		if (!pa) {
 			QM_xfer_note(2, addr, 0, size, -ENOENT);
@@ -1416,6 +1429,8 @@ static bool __write_mm(struct mm_struct *mm, uintptr_t addr, const void __user *
 		}
 		chunk = min(size, (size_t)(PAGE_SIZE - (addr & (PAGE_SIZE - 1))));
 		QM_xfer_note(2, addr, pa, chunk, 0);
+		vma = QM_find_vma(mm, addr);
+		exec_page = vma && (vma->vm_flags & VM_EXEC);
 		if (!QM_pa_may_write(pa & PAGE_MASK)) {
 			QM_xfer_note(2, addr, pa, chunk, -EPERM);
 			break;
@@ -1424,6 +1439,8 @@ static bool __write_mm(struct mm_struct *mm, uintptr_t addr, const void __user *
 			QM_xfer_note(2, addr, pa, chunk, -EIO);
 			break;
 		}
+		if (exec_page)
+			QM_flush_kernel_code((void *)__va(pa & PAGE_MASK), chunk);
 		addr += chunk;
 		buffer += chunk;
 		size -= chunk;
@@ -1485,6 +1502,24 @@ fail:
 	kvfree(tmp);
 	return false;
 }
+static void QM_flush_user_exec(struct mm_struct *mm, uintptr_t addr, size_t size)
+{
+	while (size > 0) {
+		struct vm_area_struct *vma = QM_find_vma(mm, addr);
+		size_t chunk = min(size, (size_t)(PAGE_SIZE -
+						  (addr & (PAGE_SIZE - 1))));
+
+		if (vma && (vma->vm_flags & VM_EXEC)) {
+			phys_addr_t pa = translate_linear_address(mm, addr);
+
+			if (pa)
+				QM_flush_kernel_code((void *)__va(pa & PAGE_MASK),
+						     chunk);
+		}
+		addr += chunk;
+		size -= chunk;
+	}
+}
 bool read_process_memory(struct driver_session *sess, uintptr_t addr, void __user *buffer, size_t size)
 {
 	struct mm_struct *mm;
@@ -1523,8 +1558,13 @@ bool write_process_memory(struct driver_session *sess, uintptr_t addr, const voi
 	bool result;
 	if (!size)
 		return false;
-	if (sess && sess->task && sess->task->mm == current->mm)
-		return QM_self_write(addr, buffer, size);
+	if (sess && sess->task && sess->task->mm == current->mm) {
+		bool ok = QM_self_write(addr, buffer, size);
+
+		if (ok)
+			QM_flush_user_exec(current->mm, addr, size);
+		return ok;
+	}
 	mm = session_get_mm(sess);
 	if (!mm)
 		return false;

@@ -41,32 +41,42 @@
   `translate_linear_address()`，并走线性映射。
 - 读/写前检查 `QM_pa_is_user_data` / `QM_pa_may_write`，避免页表页、
   reserved 页和不可写页。
-- 写路径增加 COW 处理：`__write_mm` 对 `VM_WRITE && !VM_SHARED` 且 PTE
-  仍是只读的页调用 `handle_mm_fault(FAULT_FLAG_WRITE)` 完成内核原生写时
-  复制，再按新 PTE 物理直写；不经过 `get_user_pages_remote`。`chan_shared`
-  的共享页 pin 改为同样的 `handle_mm_fault` + PTE `get_page()` 路径。
+- 写路径增加 COW 处理：`__write_mm` 对**私有映射**的只读 PTE 调用
+  `handle_mm_fault(FAULT_FLAG_WRITE | FAULT_FLAG_REMOTE)` 完成内核原生
+  写时复制，再按新 PTE 物理直写；不经过 `get_user_pages_remote`。
+  - 可写私有 COW 页和 file-backed 只读代码/rodata 私有页都走这条路；
+    `handle_mm_fault` 本身不做 `do_user_addr_fault` 的 `VM_WRITE` 检查，
+    新 PTE 是否可写仍由 `maybe_mkwrite(vma)` 按 VMA 权限决定。
+  - 共享映射（`VM_SHARED`）和只读匿名映射（本来就是私有页）不走 COW。
+  - 对 `VM_EXEC` VMA 的写入在物理写后追加 `dc cvau` + 全局 `ic ialluis`，
+    让目标线程看到新指令。
+  - `chan_shared` 的共享页 pin 改为同样的 `handle_mm_fault` + PTE
+    `get_page()` 路径。
 
 ### 1.3 仍未覆盖的内存面
 
-- **COW / 文件页共享**：`__write_mm` 现在对可写私有映射的只读 PTE 先走
-  `handle_mm_fault(FAULT_FLAG_WRITE)` COW。**只读 VMA 的代码/rodata 仍
-  直接写物理页**（不经 COW），会改 file-backed page cache；需要私有副本
-  时只能走 `ptedbg`/PTE 断点或额外实现只读映射的私有页替换，当前尚未做。
+- **COW / 文件页共享**：`__write_mm` 现在对私有映射（含只读文件映射的
+  代码/rodata）的只读 PTE 先走 `handle_mm_fault(FAULT_FLAG_WRITE |
+  FAULT_FLAG_REMOTE)` COW，file-backed page cache 不再被私有映射写改到。
+  共享映射仍是真实共享写（不走 COW）。目标自己仍可对自己映射做 CRC/异常
+  检查发现内容变化；需要不改代码时用 `ptedbg`/PTE 断点。
 - **`get_user_pages_remote`**：QM 核心内存路径、`chan_shared`、`ace` 包名
   读、`pagehook`、`QM_shadow_attach` 已不再使用 GUP；`QM_patch_process_code`
   已删除。`handle_mm_fault` 仅用于 COW，不经过 GUP。反作弊若 hook
   `handle_mm_fault` 或 `get_user_pages`，仍需真机验证。
 - **`ghost` 的 VMA**：`QM_map_exec_page_in()` 仍通过 `vm_mmap` 建立 VMA；
-  `/proc/self/maps` 仍能看到真实 VMA。本轮给 ACE maps/smaps 过滤增加了
-  ghost 地址区间无锁判断：目标进程自己读 `/proc/self/maps`/`smaps` 时，
-  命中 ghost 区间的 VMA 行会被跳过。它不是 VMA-less 幽灵内存，外部进程
-  `/proc/<pid>/maps`、`mincore`、pagemap 等仍可能看到；`ptedbg` 主路径
-  使用内核模拟器，不依赖 user trampoline。
+  VMA 真实存在。ACE 的 `show_map_vma`/`show_smap` 过滤用
+  `QM_ghost_hides_vma(vma->vm_mm, ...)` 无锁判断：无论读 `/proc/self/maps`
+  还是外部进程读 `/proc/<pid>/maps`，只要 VMA 属于 ghost 目标 mm，该行
+  都会被跳过（先于 `ace_cur_is_target` 判断）。它不是 VMA-less 幽灵内存；
+  `mincore`、`/proc/<pid>/pagemap`、直接 PTE 检查等仍可能看到，
+  `ptedbg` 主路径使用内核模拟器，不依赖 user trampoline。
 - **`ace.c` 的包名读取**：原先用 `access_process_vm(task, arg_start, ...,
   FOLL_FORCE)` 读目标命令行；本轮已改为 `QM_read_process_va(mm, arg_start,
   ...)` 的目标 mm 物理读路径，不再调用 `access_process_vm`。
 - **自读/自写路径**：目标与当前进程相同时走 `QM_self_read/write()` 的
-  `copy_from_user`/`copy_to_user`，不是物理页路径。
+  `copy_from_user`/`copy_to_user`，不是物理页路径；自写命中 `VM_EXEC`
+  VMA 时补 `QM_flush_user_exec()`（内核别名 `dc cvau` + 全局 `ic ialluis`）。
 - **内存 CRC/完整性校验**：反作弊可以对自己的 `.text` 或关键数据做哈希，
   任何写入都会被发现。QM 的 `ptedbg`/`clonebp`/PTE 断点可以不修改代码，
   但数据修改本身仍需结合业务逻辑规避，不能靠“物理读写”消除哈希差异。

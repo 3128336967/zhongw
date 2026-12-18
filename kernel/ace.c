@@ -103,15 +103,15 @@ static noinline int ace_maps_pre(struct kprobe *kp, struct pt_regs *regs)
 		return 0;
 	if (!vma)
 		return 0;
-	if (!ace_feat(ACE_F_MAPS))
-		return 0;
-	if (!ace_cur_is_target())
-		return 0;
-	if (QM_ghost_hides_range(current->tgid, vma->vm_start, vma->vm_end)) {
+	if (QM_ghost_hides_vma(vma->vm_mm, vma->vm_start, vma->vm_end)) {
 		atomic64_inc(&g_ace_maps_drop);
 		regs->pc = regs->regs[30];
 		return 1;
 	}
+	if (!ace_feat(ACE_F_MAPS))
+		return 0;
+	if (!ace_cur_is_target())
+		return 0;
 	if (!vma->vm_file)
 		return 0;
 	buf = kmalloc(PATH_MAX, GFP_ATOMIC);
@@ -336,15 +336,15 @@ static noinline int ace_smaps_pre(struct kprobe *kp, struct pt_regs *regs)
 		return 0;
 	if (!vma)
 		return 0;
-	if (!ace_feat(ACE_F_SMAPS))
-		return 0;
-	if (!ace_cur_is_target())
-		return 0;
-	if (QM_ghost_hides_range(current->tgid, vma->vm_start, vma->vm_end)) {
+	if (QM_ghost_hides_vma(vma->vm_mm, vma->vm_start, vma->vm_end)) {
 		atomic64_inc(&g_ace_smaps_drop);
 		regs->pc = regs->regs[30];
 		return 1;
 	}
+	if (!ace_feat(ACE_F_SMAPS))
+		return 0;
+	if (!ace_cur_is_target())
+		return 0;
 	if (!vma->vm_file)
 		return 0;
 	buf = kmalloc(PATH_MAX, GFP_ATOMIC);

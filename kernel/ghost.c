@@ -126,6 +126,27 @@ bool QM_ghost_hides_range(pid_t tgid, unsigned long start, unsigned long end)
 	return false;
 }
 
+bool QM_ghost_hides_vma(struct mm_struct *mm, unsigned long start,
+			unsigned long end)
+{
+	int i;
+
+	for (i = 0; i < QM_GHOST_MAX; i++) {
+		struct QM_ghost_ent *e = &g_ghost[i];
+		u64 base, size;
+
+		if (!smp_load_acquire(&e->used))
+			continue;
+		if (READ_ONCE(e->mm) != mm)
+			continue;
+		base = READ_ONCE(e->base);
+		size = READ_ONCE(e->size);
+		if (start < base + size && end > base)
+			return true;
+	}
+	return false;
+}
+
 int QM_ghost_write(u64 base, const void *data, size_t size)
 {
 	int i;
