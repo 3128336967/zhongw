@@ -18,8 +18,13 @@
 #include "compat.h"
 #include "sym.h"
 
-/* kern_path 在 GKI 中被 VFS 内部命名空间保护；hide_file 需要它解析父目录。 */
+/*
+ * kern_path 在 GKI 5.4~6.12 中被 VFS 内部命名空间保护；hide_file 需要它
+ * 解析父目录。6.18 去掉了该命名空间，且 MODULE_IMPORT_NS 的宏签名也变了。
+ */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0)
 MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
+#endif
 #define MAX_HIDDEN_FILES 16
 #define MAX_HIDDEN_PIDS  64
 static char  hidden_files[MAX_HIDDEN_FILES][NAME_MAX];
