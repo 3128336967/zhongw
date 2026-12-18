@@ -25,6 +25,35 @@
 
 #define PFX "[QM-hook] "
 
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 8, 0))
+typedef int (*qm_task_work_add_t)(struct task_struct *,
+				  struct callback_head *,
+				  enum task_work_notify_mode);
+#else
+typedef int (*qm_task_work_add_t)(struct task_struct *,
+				  struct callback_head *, bool);
+#endif
+static qm_task_work_add_t qm_task_work_add_ptr;
+
+/* task_work_add 在 GKI 上不导出，初始化阶段解析一次，kprobe 回调里只调指针。 */
+static void qm_task_work_resolve(void)
+{
+	if (!qm_task_work_add_ptr)
+		qm_task_work_add_ptr = (qm_task_work_add_t)
+			QM_resolve_sym("task_work_add");
+}
+
+static int qm_task_work_add(struct task_struct *task, struct callback_head *work)
+{
+	if (!qm_task_work_add_ptr)
+		return -ENOENT;
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 8, 0))
+	return qm_task_work_add_ptr(task, work, TWA_RESUME);
+#else
+	return qm_task_work_add_ptr(task, work, false);
+#endif
+}
+
 static int (*g_raw_printk)(const char *fmt, ...);
 
 static void hook_log(const char *fmt, ...)
@@ -600,7 +629,7 @@ static int krp_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 		kfree(tw);
 		return 0;
 	}
-	if (kh_task_work_add(current, &tw->cb)) {
+	if (qm_task_work_add(current, &tw->cb)) {
 		module_put(THIS_MODULE);
 		kfree(tw);
 		return 0;
@@ -651,6 +680,7 @@ int QM_hook_install(void)
 	}
 	QM_hook_stage("hook-enter");
 	strscpy(g_chan_engine, "enter", sizeof(g_chan_engine));
+	qm_task_work_resolve();
 	chan_key_build();
 	if (READ_ONCE(g_on)) {
 		QM_hook_stage("hook-already-on");
