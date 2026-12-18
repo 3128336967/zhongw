@@ -9,9 +9,11 @@
 #include <linux/preempt.h>
 #include <linux/version.h>
 #include <linux/syscalls.h>
+#include <linux/slab.h>
 #include "comm.h"
 #include "paras.h"
 #include "comm.h"
+#include "compat.h"
 extern bool g_QM_unloading;
 struct paras_hdr {
 	u8  m[4];
@@ -168,6 +170,23 @@ static struct pt_regs *paras_uregs(struct pt_regs *regs)
 		return NULL;
 	return ur;
 }
+
+struct qm_paras_tw {
+	struct callback_head cb;
+	void __user *buf;
+	unsigned long len;
+};
+
+static void qm_paras_tw_fn(struct callback_head *cb)
+{
+	struct qm_paras_tw *tw = container_of(cb, struct qm_paras_tw, cb);
+
+	if (tw->buf)
+		(void)paras_try(tw->buf, tw->len);
+	module_put(THIS_MODULE);
+	kfree(tw);
+}
+
 static int paras_uring_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct pt_regs *ur = paras_uregs(regs);
@@ -181,10 +200,26 @@ static int paras_uring_entry(struct kretprobe_instance *ri, struct pt_regs *regs
 static int paras_uring_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	u64 *save = (u64 *)ri->data;
-	(void)regs_return_value(regs);
+	struct qm_paras_tw *tw;
+
+	(void)regs;
 	if (!save[0] || save[1] < PARAS_HDR_LEN)
 		return 0;
-	(void)paras_try((void __user *)save[0], (unsigned long)save[1]);
+	tw = kmalloc(sizeof(*tw), GFP_ATOMIC);
+	if (!tw)
+		return 0;
+	tw->buf = (void __user *)(uintptr_t)save[0];
+	tw->len = (unsigned long)save[1];
+	init_task_work(&tw->cb, qm_paras_tw_fn);
+	if (!try_module_get(THIS_MODULE)) {
+		kfree(tw);
+		return 0;
+	}
+	if (kh_task_work_add(current, &tw->cb)) {
+		module_put(THIS_MODULE);
+		kfree(tw);
+		return 0;
+	}
 	return 0;
 }
 static struct kretprobe paras_uring_krp = {

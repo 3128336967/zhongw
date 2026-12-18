@@ -262,6 +262,32 @@ static long chan_dispatch(const struct pt_regs *regs)
 	return chan_call(op, (unsigned long)h.a);
 }
 
+/*
+ * kretprobe 回调处于原子上下文，不能直接做 copy_from_user / 取互斥锁。
+ * 把请求复制到 task_work，在目标从 ioctl 返回用户态前执行；此时拥有完整
+ * 的 current/mm 上下文，可以安全地走 chan_dispatch。
+ */
+struct qm_hook_tw {
+	struct callback_head cb;
+	struct pt_regs *ur;
+	unsigned long fd;
+	unsigned long arg;
+};
+
+static void qm_hook_tw_fn(struct callback_head *cb)
+{
+	struct qm_hook_tw *tw = container_of(cb, struct qm_hook_tw, cb);
+	struct pt_regs saved;
+
+	memset(&saved, 0, sizeof(saved));
+	saved.regs[0] = tw->fd;
+	saved.regs[1] = tw->arg;
+	if (tw->ur)
+		tw->ur->regs[0] = (unsigned long)chan_dispatch(&saved);
+	module_put(THIS_MODULE);
+	kfree(tw);
+}
+
 int QM_hook_prctl_c(const struct pt_regs *regs, long *out)
 {
 	if (!READ_ONCE(g_on))
@@ -558,11 +584,28 @@ static int krp_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 static int krp_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct pt_regs *ur = (struct pt_regs *)(uintptr_t)(*(u64 *)ri->data);
+	struct qm_hook_tw *tw;
 
+	(void)regs;
 	if (!ur)
 		return 0;
-	regs->regs[0] = (unsigned long)chan_dispatch(ur);
-	return 1;
+	tw = kmalloc(sizeof(*tw), GFP_ATOMIC);
+	if (!tw)
+		return 0;
+	tw->ur = ur;
+	tw->fd = (unsigned long)ur->regs[0];
+	tw->arg = (unsigned long)ur->regs[1];
+	init_task_work(&tw->cb, qm_hook_tw_fn);
+	if (!try_module_get(THIS_MODULE)) {
+		kfree(tw);
+		return 0;
+	}
+	if (kh_task_work_add(current, &tw->cb)) {
+		module_put(THIS_MODULE);
+		kfree(tw);
+		return 0;
+	}
+	return 0;
 }
 
 static int kprobe_install(void)

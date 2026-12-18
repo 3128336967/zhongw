@@ -7,6 +7,7 @@
 #include <linux/rwsem.h>
 #include <linux/io.h>
 #include <linux/sched.h>
+#include <linux/task_work.h>
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0))
 #include <linux/sched/mm.h>
 #endif
@@ -17,9 +18,11 @@
 #include <linux/mmap_lock.h>
 #define kh_mmap_read_lock(mm)   mmap_read_lock(mm)
 #define kh_mmap_read_unlock(mm) mmap_read_unlock(mm)
+#define kh_task_work_add(task, work) task_work_add((task), (work), TWA_RESUME)
 #else
 #define kh_mmap_read_lock(mm)   down_read(&(mm)->mmap_sem)
 #define kh_mmap_read_unlock(mm) up_read(&(mm)->mmap_sem)
+#define kh_task_work_add(task, work) task_work_add((task), (work), false)
 #define mmap_read_lock(mm)        down_read(&(mm)->mmap_sem)
 #define mmap_read_unlock(mm)      up_read(&(mm)->mmap_sem)
 #define mmap_write_lock(mm)       down_write(&(mm)->mmap_sem)

@@ -229,6 +229,31 @@ static struct kretprobe ace_status_krp = {
 	.handler = ace_status_ret,
 	.maxactive = 32,
 };
+
+/*
+ * kprobe 的 pre_handler 里不能调用会睡眠的 strncpy_from_user()。
+ * 逐字节 nofault 复制，遇到 NUL 就停，避免越过字符串末尾碰到不可访问页。
+ */
+static int ace_copy_path(char *dst, const void __user *src, size_t size)
+{
+	size_t i;
+
+	if (!dst || !src || size < 2)
+		return -EINVAL;
+	for (i = 0; i + 1 < size; i++) {
+		char c;
+
+		if (QM_copy_from_user_nofault(&c,
+					      (const char __user *)src + i, 1))
+			return -EFAULT;
+		dst[i] = c;
+		if (!c)
+			return (int)i;
+	}
+	dst[size - 1] = '\0';
+	return (int)(size - 1);
+}
+
 static noinline bool ace_fs_hit(const struct pt_regs *regs)
 {
 	char __user *p;
@@ -242,10 +267,9 @@ static noinline bool ace_fs_hit(const struct pt_regs *regs)
 		return false;
 	{
 		char buf[128];
-		long n = strncpy_from_user(buf, p, sizeof(buf) - 1);
-		if (n <= 0)
+
+		if (ace_copy_path(buf, p, sizeof(buf)) <= 0)
 			return false;
-		buf[n] = '\0';
 		hit = ace_fs_deny(buf);
 	}
 	return hit;
@@ -336,11 +360,10 @@ static noinline bool ace_fd_dir_hit(const struct pt_regs *regs)
 		return false;
 	if (!ace_cur_is_target())
 		return false;
-	n = strncpy_from_user(buf, (const char __user *)regs->regs[1],
-			      sizeof(buf) - 1);
+	n = ace_copy_path(buf, (const void __user *)regs->regs[1],
+			  sizeof(buf));
 	if (n <= 0)
 		return false;
-	buf[n] = '\0';
 	if (strncmp(buf, "/proc/", 6) != 0)
 		return false;
 	s = strstr(buf, "/fd");
@@ -442,7 +465,7 @@ static noinline int ace_connect_pre(struct kprobe *kp, struct pt_regs *regs)
 		return 0;
 	if (!ace_feat(ACE_F_PORT))
 		return 0;
-	if (copy_from_user(buf, sa, sizeof(buf)))
+	if (QM_copy_from_user_nofault(buf, sa, sizeof(buf)))
 		return 0;
 	if ((buf[0] | (buf[1] << 8)) != 2)
 		return 0;
