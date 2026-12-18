@@ -869,6 +869,7 @@ static void __exit driver_unload(void)
 	printk("[+] QM: unload start\n");
 	QM_hook_remove();          /* 先拆 ioctl 通道：之后不会再有新请求进来 */
 	printk("[+] QM: -hook\n");
+	QM_hook_quiesce();         /* 等已经跳进钩子入口的在途调用退出 */
 	paras_exit();
 	printk("[+] QM: -paras\n");
 	QM_chan_shared_stop();     /* 停共享页两个内核线程并等它们真的退出 */
@@ -876,6 +877,7 @@ static void __exit driver_unload(void)
 	synchronize_rcu();
 	/* 入口已摘、在途 dispatch 全部退出后才能释放会话/子系统 */
 	wait_event(g_dispatch_wq, atomic_read(&g_dispatch_active) == 0);
+	QM_hook_quiesce();
 
 	/* 恢复可见性：必须在任何 free 之前；仍失败则自环兜底，避免 free_module 写 LIST_POISON */
 	(void)QM_modhide_restore();

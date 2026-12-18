@@ -41,6 +41,7 @@ struct QM_chan_frame {
 int  QM_hook_install(void);
 void QM_hook_stage(const char *s);
 void QM_hook_remove(void);
+void QM_hook_quiesce(void);
 int  QM_hook_state(void);
 const char *QM_hook_engine(void);
 void QM_hook_chan_key(const u8 **key, unsigned int *len);

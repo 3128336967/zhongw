@@ -13,6 +13,7 @@
 #include <linux/mutex.h>
 #include <linux/smp.h>
 #include <linux/version.h>
+#include <linux/wait.h>
 #include <generated/uapi/linux/version.h>
 #include "compat.h"
 #include "comm.h"
@@ -24,6 +25,32 @@
 #include "rthook.h"
 
 #define PFX "[QM-hook] "
+
+/*
+ * hook 入口在途计数：inline/table/trampoline 已经跳到模块代码，但
+ * QM_dispatch_ioctl 的 active 计数还没开始，卸载只等 dispatch 会漏掉这
+ * 个窗口。所有入口（含 kretprobe 回退）进入/退出时计数，卸载在拆掉
+ * 入口后等待归零。
+ */
+static atomic_t g_hook_inflight = ATOMIC_INIT(0);
+static DECLARE_WAIT_QUEUE_HEAD(g_hook_inflight_wq);
+
+static inline void qm_hook_enter(void)
+{
+	atomic_inc(&g_hook_inflight);
+}
+
+static inline void qm_hook_exit(void)
+{
+	if (atomic_dec_and_test(&g_hook_inflight))
+		wake_up_all(&g_hook_inflight_wq);
+}
+
+void QM_hook_quiesce(void)
+{
+	wait_event(g_hook_inflight_wq,
+		   atomic_read(&g_hook_inflight) == 0);
+}
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 8, 0))
 typedef int (*qm_task_work_add_t)(struct task_struct *,
@@ -319,12 +346,18 @@ static void qm_hook_tw_fn(struct callback_head *cb)
 
 int QM_hook_prctl_c(const struct pt_regs *regs, long *out)
 {
+	long ret = 0;
+
+	qm_hook_enter();
 	if (!READ_ONCE(g_on))
-		return 0;
+		goto out;
 	if (!chan_allowed(regs))
-		return 0;
+		goto out;
 	*out = chan_dispatch(regs);
-	return 1;
+	ret = 1;
+out:
+	qm_hook_exit();
+	return ret;
 }
 
 /* 表钩子：sys_call_table[__NR_ioctl] 直接指向本 shim */
@@ -529,12 +562,17 @@ static void inline_remove(void)
  */
 long QM_table_c(const struct pt_regs *regs)
 {
-	if (READ_ONCE(g_on) && chan_allowed(regs))
-		return chan_dispatch(regs);
+	long ret;
 
-	if (QM_table_orig)
-		return ((long (*)(const struct pt_regs *))QM_table_orig)(regs);
-	return -ENOSYS;
+	qm_hook_enter();
+	if (READ_ONCE(g_on) && chan_allowed(regs))
+		ret = chan_dispatch(regs);
+	else if (QM_table_orig)
+		ret = ((long (*)(const struct pt_regs *))QM_table_orig)(regs);
+	else
+		ret = -ENOSYS;
+	qm_hook_exit();
+	return ret;
 }
 
 static unsigned long g_sct_slot;   /* &sys_call_table[__NR_ioctl] */
@@ -600,14 +638,19 @@ static int krp_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct pt_regs *ur = hook_uregs(regs);
 	u64 *slot = (u64 *)ri->data;
+	int ret = 1;
 
+	qm_hook_enter();
 	*slot = 0;
 	if (!READ_ONCE(g_on) || !ur)
-		return 1;
+		goto out;
 	if (!chan_allowed(ur))
-		return 1;
+		goto out;
 	*slot = (u64)(uintptr_t)ur;   /* 返回时会话里 regs[0] 已是返回值，必须提前存 */
-	return 0;
+	ret = 0;
+out:
+	qm_hook_exit();
+	return ret;
 }
 
 static int krp_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
@@ -616,24 +659,27 @@ static int krp_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 	struct qm_hook_tw *tw;
 
 	(void)regs;
+	qm_hook_enter();
 	if (!ur)
-		return 0;
+		goto out;
 	tw = kmalloc(sizeof(*tw), GFP_ATOMIC);
 	if (!tw)
-		return 0;
+		goto out;
 	tw->ur = ur;
 	tw->fd = (unsigned long)ur->regs[0];
 	tw->arg = (unsigned long)ur->regs[1];
 	init_task_work(&tw->cb, qm_hook_tw_fn);
 	if (!try_module_get(THIS_MODULE)) {
 		kfree(tw);
-		return 0;
+		goto out;
 	}
 	if (qm_task_work_add(current, &tw->cb)) {
 		module_put(THIS_MODULE);
 		kfree(tw);
-		return 0;
+		goto out;
 	}
+out:
+	qm_hook_exit();
 	return 0;
 }
 
