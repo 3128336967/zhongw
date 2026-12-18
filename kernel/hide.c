@@ -33,6 +33,7 @@
 #include "process.h"
 #include "compat.h"
 #include "sym.h"
+#include "resolve.h"
 
 /*
  * kern_path 在 GKI 5.4~6.12 中被 VFS 内部命名空间保护；hide_file 需要它
@@ -43,6 +44,28 @@ MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
 #endif
 #define MAX_HIDDEN_FILES 16
 #define MAX_HIDDEN_PIDS  64
+
+/*
+ * kern_path/path_put 在部分 GKI 6.1 树上没有导出，直接引用会让整个模块
+ * 在 init_module 时因 Unknown symbol 失败。这里改为运行时解析内核符号。
+ */
+typedef typeof(kern_path) *qm_hide_kern_path_t;
+typedef typeof(path_put) *qm_hide_path_put_t;
+static qm_hide_kern_path_t qm_hide_kern_path;
+static qm_hide_path_put_t qm_hide_path_put;
+
+static int qm_hide_resolve_path(void)
+{
+	if (!qm_hide_kern_path)
+		qm_hide_kern_path =
+			(qm_hide_kern_path_t)QM_resolve_sym("kern_path");
+	if (!qm_hide_path_put)
+		qm_hide_path_put =
+			(qm_hide_path_put_t)QM_resolve_sym("path_put");
+	if (!qm_hide_kern_path || !qm_hide_path_put)
+		return -ENOENT;
+	return 0;
+}
 static char  hidden_files[MAX_HIDDEN_FILES][NAME_MAX];
 static struct dentry *hidden_file_dirs[MAX_HIDDEN_FILES];
 static u8    hidden_file_modes[MAX_HIDDEN_FILES];
@@ -1132,9 +1155,11 @@ static int hide_file_mode(const char *path, u8 mode)
 	base = base ? base + 1 : path;
 	if (strlen(base) >= NAME_MAX)
 		return -EINVAL;
-	if (kern_path(path, LOOKUP_PARENT, &p) == 0) {
+	if (qm_hide_resolve_path()) {
+		pr_warn_once("[QM-hide] kern_path/path_put unresolved\n");
+	} else if (qm_hide_kern_path(path, LOOKUP_PARENT, &p) == 0) {
 		dir = dget(p.dentry);
-		path_put(&p);
+		qm_hide_path_put(&p);
 	}
 	if (hidden_file_count >= MAX_HIDDEN_FILES)
 		goto enospc;
