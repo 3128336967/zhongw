@@ -1187,6 +1187,25 @@ int hide_process(pid_t pid)
 	pr_info("[QM-hide] hide_process(pid=%d) 探针 ret=%d 已登记=%d\n", pid, ret, hidden_pid_count);
 	return ret;
 }
+
+int hide_forget_pid(pid_t pid)
+{
+	int i, j = 0, n = 0;
+
+	if (pid <= 0)
+		return 0;
+	for (i = 0; i < hidden_pid_count; i++) {
+		if (hidden_pids[i] == pid) {
+			n++;
+			continue;
+		}
+		hidden_pids[j++] = hidden_pids[i];
+	}
+	for (; j < hidden_pid_count; j++)
+		hidden_pids[j] = 0;
+	hidden_pid_count = j;
+	return n;
+}
 /*
  * 回收已退出进程的隐藏登记。
  * hidden_pids[] 存的是数字 pid，name_is_hidden_pid() 按数字匹配 ——

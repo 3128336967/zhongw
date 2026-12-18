@@ -4,5 +4,6 @@
 int  QMcfg_init(void);
 void QMcfg_exit(void);
 void QMcfg_bind_pid(pid_t tgid);
+void QMcfg_forget_pid(pid_t tgid);
 bool QMcfg_hide_driver_on(void);
 #endif

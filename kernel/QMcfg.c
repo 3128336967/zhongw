@@ -148,3 +148,9 @@ void QMcfg_exit(void)
 {
 	g_bound_tgid = 0;
 }
+
+void QMcfg_forget_pid(pid_t tgid)
+{
+	if (tgid > 0 && g_bound_tgid == tgid)
+		g_bound_tgid = 0;
+}

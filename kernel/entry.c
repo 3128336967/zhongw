@@ -69,10 +69,12 @@ static void QM_target_cleanup(pid_t tgid)
 	(void)QM_pt_release_tgid(tgid);
 	(void)pagehook_release_tgid(tgid);
 	(void)sharemem_release_owner(tgid);
+	(void)hide_forget_pid(tgid);
 	(void)QM_hide_reap();
 	ace_clear_pid();
 	touch_release_all();
 	(void)ks_api_ksgyro_disable();
+	QMcfg_forget_pid(tgid);
 }
 
 /* 会话是否仍可用；目标已退出时顺手做连带清理并拆会话 */
@@ -210,6 +212,8 @@ static long dispatch_ioctl(unsigned int cmd, unsigned long arg)
 		if (pid <= 1)
 			return -EINVAL;
 		pr_info("QM: BIND pid=%d\n", pid);
+		if (g_sess && g_sess->bound && g_sess->tgid != pid)
+			QM_target_cleanup(g_sess->tgid);
 		if (!g_sess) {
 			g_sess = session_create();
 			if (!g_sess)
@@ -230,8 +234,11 @@ static long dispatch_ioctl(unsigned int cmd, unsigned long arg)
 		 * 只复位不 kfree：并发请求可能正持有 g_sess 指针，
 		 * 在这里 free 会让它们踩到已释放内存（UAF）。
 		 */
-		if (g_sess)
+		if (g_sess) {
+			if (g_sess->bound)
+				QM_target_cleanup(g_sess->tgid);
 			session_reset(g_sess);
+		}
 		return 0;
 	}
 	case OP_SET_MODE:
