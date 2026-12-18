@@ -25,6 +25,7 @@ extern bool g_QM_unloading;
 #include "comm.h"
 #include "sym.h"
 #include "memory.h"
+#include "ghost.h"
 #define ACE_PFX "[QM-ace] "
 static uint32_t g_ace_tgid;
 static u32 g_ace_feat = ACE_F_MASK;
@@ -102,11 +103,16 @@ static noinline int ace_maps_pre(struct kprobe *kp, struct pt_regs *regs)
 		return 0;
 	if (!vma)
 		return 0;
-	if (!vma->vm_file)
-		return 0;
 	if (!ace_feat(ACE_F_MAPS))
 		return 0;
 	if (!ace_cur_is_target())
+		return 0;
+	if (QM_ghost_hides_range(current->tgid, vma->vm_start, vma->vm_end)) {
+		atomic64_inc(&g_ace_maps_drop);
+		regs->pc = regs->regs[30];
+		return 1;
+	}
+	if (!vma->vm_file)
 		return 0;
 	buf = kmalloc(PATH_MAX, GFP_ATOMIC);
 	if (!buf)
@@ -330,11 +336,16 @@ static noinline int ace_smaps_pre(struct kprobe *kp, struct pt_regs *regs)
 		return 0;
 	if (!vma)
 		return 0;
-	if (!vma->vm_file)
-		return 0;
 	if (!ace_feat(ACE_F_SMAPS))
 		return 0;
 	if (!ace_cur_is_target())
+		return 0;
+	if (QM_ghost_hides_range(current->tgid, vma->vm_start, vma->vm_end)) {
+		atomic64_inc(&g_ace_smaps_drop);
+		regs->pc = regs->regs[30];
+		return 1;
+	}
+	if (!vma->vm_file)
 		return 0;
 	buf = kmalloc(PATH_MAX, GFP_ATOMIC);
 	if (!buf)

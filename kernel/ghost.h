@@ -29,6 +29,8 @@ int  QM_ghost_reserve(pid_t tgid, u64 size, u64 near, u64 *base_out);
 int  QM_ghost_write(u64 base, const void *data, size_t size);
 /* 把影子区里的代码入口记下来，供上层跳转用 */
 int  QM_ghost_info(pid_t tgid, struct QM_ghost_info *out);
+/* ACE maps/smaps 过滤用：无锁判断 [start,end) 是否落在某 tgid 的 ghost 区 */
+bool QM_ghost_hides_range(pid_t tgid, unsigned long start, unsigned long end);
 /* 释放 */
 int  QM_ghost_destroy(pid_t tgid);
 int  QM_ghost_exit_all(void);

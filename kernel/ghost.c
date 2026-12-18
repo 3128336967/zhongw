@@ -6,6 +6,7 @@
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
 #include <linux/version.h>
+#include <linux/smp.h>
 
 #include "ghost.h"
 #include "memory.h"
@@ -89,13 +90,13 @@ int QM_ghost_reserve(pid_t tgid, u64 size, u64 near, u64 *base_out)
 		return -ENOMEM;
 	}
 
-	e->used = 1;
 	e->tgid = tgid;
 	e->base = base;
 	e->size = size;
 	e->written = 0;
 	e->mm = mm;
 	e->task = task;
+	smp_store_release(&e->used, 1);
 	r = 0;
 	mutex_unlock(&g_ghost_lock);
 
@@ -103,6 +104,26 @@ int QM_ghost_reserve(pid_t tgid, u64 size, u64 near, u64 *base_out)
 		*base_out = base;
 	pr_info("QM-ghost: tgid=%d 预留 %llu 字节 @0x%lx\n", tgid, size, base);
 	return r;
+}
+
+bool QM_ghost_hides_range(pid_t tgid, unsigned long start, unsigned long end)
+{
+	int i;
+
+	for (i = 0; i < QM_GHOST_MAX; i++) {
+		struct QM_ghost_ent *e = &g_ghost[i];
+		u64 base, size;
+
+		if (!smp_load_acquire(&e->used))
+			continue;
+		if (READ_ONCE(e->tgid) != tgid)
+			continue;
+		base = READ_ONCE(e->base);
+		size = READ_ONCE(e->size);
+		if (start < base + size && end > base)
+			return true;
+	}
+	return false;
 }
 
 int QM_ghost_write(u64 base, const void *data, size_t size)

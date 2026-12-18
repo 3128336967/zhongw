@@ -57,8 +57,11 @@
   已删除。`handle_mm_fault` 仅用于 COW，不经过 GUP。反作弊若 hook
   `handle_mm_fault` 或 `get_user_pages`，仍需真机验证。
 - **`ghost` 的 VMA**：`QM_map_exec_page_in()` 仍通过 `vm_mmap` 建立 VMA；
-  `/proc/self/maps` 能看到。QM 的 `ptedbg` 主路径使用内核模拟器，不依赖
-  user trampoline；但若使用 `ghost` 做用户态跳板，它不是 VMA-less 幽灵内存。
+  `/proc/self/maps` 仍能看到真实 VMA。本轮给 ACE maps/smaps 过滤增加了
+  ghost 地址区间无锁判断：目标进程自己读 `/proc/self/maps`/`smaps` 时，
+  命中 ghost 区间的 VMA 行会被跳过。它不是 VMA-less 幽灵内存，外部进程
+  `/proc/<pid>/maps`、`mincore`、pagemap 等仍可能看到；`ptedbg` 主路径
+  使用内核模拟器，不依赖 user trampoline。
 - **`ace.c` 的包名读取**：原先用 `access_process_vm(task, arg_start, ...,
   FOLL_FORCE)` 读目标命令行；本轮已改为 `QM_read_process_va(mm, arg_start,
   ...)` 的目标 mm 物理读路径，不再调用 `access_process_vm`。
