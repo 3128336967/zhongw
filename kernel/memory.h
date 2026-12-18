@@ -19,11 +19,9 @@ struct QM_phys_map {
 struct driver_session
 {
 	struct task_struct *task;
-	struct mm_struct *mm_pin;
 	pid_t tgid;                 /* 绑定目标的 tgid，仅用于状态报告 */
 	int read_mode;
 	bool bound;
-	spinlock_t lock;
 };
 #define QM_HAVE_TR_STATS 1
 struct QM_map_stats
@@ -102,9 +100,8 @@ struct mm_struct *session_get_mm(struct driver_session *sess);
  * 只有 OP_BIND 能救，但目标是死的时 BIND 返回 -ESRCH，形成死锁。
  *
  * session_revalidate() 在每个分发入口做一次惰性校验：
- *   - 目标已退出/已 exit_mm → 就地拆会话（释放 mm 引用、put_task_struct），返回 false；
- *   - 目标还活着但 mm 变了 → 换成新的 mm 引用；
- * 这样客户端只要重新 BIND 就能自愈，且不会把死进程的整个地址空间钉住。
+ *   - 目标已退出/已 exit_mm → 返回 false，由调用方拆会话；
+ * 每次操作由 session_get_mm() 临时取 mm 引用，不再跨请求 pin 住 mm。
  */
 bool session_revalidate(struct driver_session *sess);
 void session_reset(struct driver_session *sess);

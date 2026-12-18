@@ -1283,23 +1283,22 @@ bool write_physical_address(phys_addr_t pa, const void __user *buffer, size_t si
 }
 struct mm_struct *session_get_mm(struct driver_session *sess)
 {
+	struct mm_struct *mm;
+
 	if (!sess)
 		return NULL;
-	if (sess->mm_pin) {
-		mmget(sess->mm_pin);
-		return sess->mm_pin;
-	}
 	if (!sess->task)
 		return NULL;
-	return kh_get_task_mm(sess->task);
-}
-
-static void session_unpin_mm(struct driver_session *sess)
-{
-	if (sess && sess->mm_pin) {
-		QM_mmput(sess->mm_pin);
-		sess->mm_pin = NULL;
+	mm = kh_get_task_mm(sess->task);
+	if (!mm)
+		return NULL;
+	if (!mmget_not_zero(mm)) {
+		QM_mmput(mm);
+		return NULL;
 	}
+	/* 返回 mmget_not_zero() 那一份引用；调用方负责 QM_mmput() */
+	QM_mmput(mm);
+	return mm;
 }
 static bool QM_tr_range_cached(uintptr_t addr, size_t size)
 {
@@ -1571,7 +1570,6 @@ struct driver_session *session_create(void)
 	sess = kzalloc(sizeof(*sess), GFP_KERNEL);
 	if (!sess)
 		return NULL;
-	spin_lock_init(&sess->lock);
 	sess->read_mode = MODE_FAST;
 	return sess;
 }
@@ -1584,7 +1582,6 @@ void session_bind(struct driver_session *sess, pid_t pid)
 	if (!sess)
 		return;
 	QM_map_cache_purge();
-	session_unpin_mm(sess);
 	if (sess->task) {
 		put_task_struct(sess->task);
 		sess->task = NULL;
@@ -1651,15 +1648,8 @@ bool session_revalidate(struct driver_session *sess)
 		QM_mmput(mm);
 		goto dead;
 	}
-	QM_mmput(mm);                  /* 放掉 mmget_not_zero 的那份，只留 get_task_mm 的 */
-	if (sess->mm_pin != mm) {
-		if (sess->mm_pin)
-			QM_mmput(sess->mm_pin);   /* 放掉过期的缓存引用 */
-		sess->mm_pin = mm;              /* 接管 get_task_mm 给的那份 */
-	} else {
-		/* 还是同一个 mm：新取的那份直接还掉，继续用已有缓存引用 */
-		QM_mmput(mm);
-	}
+	QM_mmput(mm);                  /* get_task_mm 的引用 */
+	QM_mmput(mm);                  /* mmget_not_zero 的引用 */
 	return true;
 
 dead:
@@ -1675,7 +1665,6 @@ void session_reset(struct driver_session *sess)
 {
 	if (!sess)
 		return;
-	session_unpin_mm(sess);
 	if (sess->task) {
 		put_task_struct(sess->task);
 		sess->task = NULL;
@@ -1688,7 +1677,6 @@ void session_destroy(struct driver_session *sess)
 {
 	if (!sess)
 		return;
-	session_unpin_mm(sess);
 	if (sess->task) {
 		put_task_struct(sess->task);
 		sess->task = NULL;

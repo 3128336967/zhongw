@@ -9,6 +9,9 @@
 #include <linux/string.h>
 #include <linux/mm.h>
 #include <linux/sched.h>
+#include <linux/mutex.h>
+#include <linux/spinlock.h>
+#include <linux/wait.h>
 #include <asm/page.h>
 #include <asm/sysreg.h>
 #include "compat.h"
@@ -44,6 +47,10 @@ char g_QM_diag_ph[192] = "pagehook: uninit";
 char g_QM_diag_sm[192] = "sharemem: uninit";
 static struct driver_session *g_sess;
 static bool g_empty_init;
+static DEFINE_MUTEX(g_dispatch_lock);
+static DEFINE_SPINLOCK(g_dispatch_gate);
+static atomic_t g_dispatch_active = ATOMIC_INIT(0);
+static DECLARE_WAIT_QUEUE_HEAD(g_dispatch_wq);
 
 extern int  QM_hide_reap(void);
 extern void touch_release_all(void);
@@ -715,7 +722,27 @@ static long dispatch_ioctl(unsigned int cmd, unsigned long arg)
 }
 long QM_dispatch_ioctl(unsigned int cmd, unsigned long arg)
 {
-	return dispatch_ioctl(cmd, arg);
+	unsigned long flags;
+	long ret;
+
+	spin_lock_irqsave(&g_dispatch_gate, flags);
+	if (READ_ONCE(g_QM_unloading)) {
+		spin_unlock_irqrestore(&g_dispatch_gate, flags);
+		return -ENODEV;
+	}
+	atomic_inc(&g_dispatch_active);
+	spin_unlock_irqrestore(&g_dispatch_gate, flags);
+
+	mutex_lock(&g_dispatch_lock);
+	if (READ_ONCE(g_QM_unloading))
+		ret = -ENODEV;
+	else
+		ret = dispatch_ioctl(cmd, arg);
+	mutex_unlock(&g_dispatch_lock);
+
+	if (atomic_dec_and_test(&g_dispatch_active))
+		wake_up_all(&g_dispatch_wq);
+	return ret;
 }
 static int __init driver_entry(void)
 {
@@ -820,6 +847,8 @@ printk(KERN_INFO "QM: init 完成 level=%d\n", init_level);
 }
 static void __exit driver_unload(void)
 {
+	unsigned long flags;
+
 	if (g_empty_init)
 		return;
 
@@ -829,8 +858,12 @@ static void __exit driver_unload(void)
 	 * 会在整个拆卸过程中继续把 OP_* 分发进已经被释放的子系统，随机 panic
 	 * 或卡死在 mmap_lock 上（表现为 rmmod 卡 D 状态）。
 	 */
+	spin_lock_irqsave(&g_dispatch_gate, flags);
 	WRITE_ONCE(g_QM_unloading, true);
+	spin_unlock_irqrestore(&g_dispatch_gate, flags);
 	synchronize_rcu();
+	/* 先等在途 dispatch 退出，再拆 paras/chan 和子系统，避免请求踩已释放状态 */
+	wait_event(g_dispatch_wq, atomic_read(&g_dispatch_active) == 0);
 	printk("[+] QM: unload start\n");
 	QM_hook_remove();          /* 先拆 ioctl 通道：之后不会再有新请求进来 */
 	printk("[+] QM: -hook\n");
@@ -839,6 +872,8 @@ static void __exit driver_unload(void)
 	QM_chan_shared_stop();     /* 停共享页两个内核线程并等它们真的退出 */
 	printk("[+] QM: -chan\n");
 	synchronize_rcu();
+	/* 入口已摘、在途 dispatch 全部退出后才能释放会话/子系统 */
+	wait_event(g_dispatch_wq, atomic_read(&g_dispatch_active) == 0);
 
 	/* 恢复可见性：必须在任何 free 之前；仍失败则自环兜底，避免 free_module 写 LIST_POISON */
 	(void)QM_modhide_restore();
