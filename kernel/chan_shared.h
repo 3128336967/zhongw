@@ -22,8 +22,8 @@
 /* 子操作（用户态填 req->op） */
 enum QM_req_op {
 	WREQ_NONE = 0,
-	WREQ_VMEM_READ,		/* 读目标进程内存 */
-	WREQ_VMEM_WRITE,	/* 写目标进程内存 */
+	WREQ_VMEM_READ,		/* 读当前连接客户端内存 */
+	WREQ_VMEM_WRITE,	/* 写当前连接客户端内存 */
 	WREQ_VMEM_INFO,		/* 模块基址等 */
 	WREQ_TOUCH_DOWN,
 	WREQ_TOUCH_MOVE,
@@ -50,7 +50,7 @@ struct QM_chan_req {
 	volatile int user;	/* 内核置 1：已完成 */
 	volatile int op;
 	volatile int status;
-	int tgid;
+	int tgid;		/* 保留 ABI；内核以已连接 task/mm 为准 */
 	u32 rsv;
 	struct QM_vmemrw rw;
 	u64 arg0;		/* 透传参数 */

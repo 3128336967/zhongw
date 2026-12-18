@@ -28,6 +28,7 @@
 #include "comm.h"
 extern int hide_process(pid_t pid);
 #include "memory.h"
+#include "sym.h"
 
 /*
  * 设备适配：get_user_pages_remote 在 5.10..6.18 之间改过签名，
@@ -87,12 +88,12 @@ static int chan_attach(struct task_struct *task)
 {
 	struct mm_struct *mm = get_task_mm(task);
 	struct page *page = NULL;
+	struct QM_chan_req *req;
 	int r;
 
-	if (g_proc)
-		return -EBUSY;
-	if (!mm)
+	if (!mm) {
 		return -EINVAL;
+	}
 
 	QM_MMAP_RD_LOCK(mm);
 	r = chan_pin_page(mm, g_page_va, &page);
@@ -102,16 +103,26 @@ static int chan_attach(struct task_struct *task)
 		return r;
 	}
 
+	req = (struct QM_chan_req *)(uintptr_t)page_address(page);
+	/* 首次连接清一次控制区，避免残留请求；发布前完成，不能被分发线程看到 */
+	memset((void *)req, 0, sizeof(*req));
+
+	mutex_lock(&g_chan_ops_lock);
+	if (g_proc) {
+		mutex_unlock(&g_chan_ops_lock);
+		chan_unpin_page(page);
+		mmput(mm);
+		return -EBUSY;
+	}
+	get_task_struct(task);
 	g_mm = mm;
 	g_page = page;
-	get_task_struct(task);
 	g_proc = task;
-	g_req = (struct QM_chan_req *)(uintptr_t)page_address(page);
-	/* 首次连接清一次控制区，避免残留请求 */
-	memset((void *)g_req, 0, sizeof(*g_req));
+	g_req = req;
+	mutex_unlock(&g_chan_ops_lock);
 
 	pr_info("QM-chan: 已连接 %s (tgid=%d) page=%px va=%lx\n",
-		g_comm, task->tgid, g_req, g_page_va);
+		g_comm, task->tgid, req, g_page_va);
 	return 0;
 }
 
@@ -140,30 +151,31 @@ static void chan_detach(void)
 		mmput(mm);
 }
 
+/* 读取当前连接者并带回一份 task 引用，避免与 detach 并发时悬空。 */
+static struct task_struct *chan_get_conn_task(void)
+{
+	struct task_struct *t;
+
+	mutex_lock(&g_chan_ops_lock);
+	t = g_proc;
+	if (t)
+		get_task_struct(t);
+	mutex_unlock(&g_chan_ops_lock);
+	return t;
+}
+
 /* ---------------- 请求处理 ---------------- */
 static long chan_do_vmem(struct QM_chan_req *q, int write)
 {
-	struct task_struct *t;
-	struct mm_struct *mm;
+	struct mm_struct *mm = g_mm;
 	unsigned long left = q->rw.size;
 	u64 ua = q->rw.addr, ub = q->rw.buf;
 	int done = 0;
 
 	if (!left || left > (64UL << 20))
 		return -EINVAL;
-
-	rcu_read_lock();
-	t = find_task_by_vpid(q->tgid);
-	if (t)
-		get_task_struct(t);
-	rcu_read_unlock();
-	if (!t)
-		return -ESRCH;
-
-	mm = get_task_mm(t);
-	put_task_struct(t);
 	if (!mm)
-		return -EINVAL;
+		return -ENODEV;
 
 	while (left) {
 		u8 tmp[256];
@@ -183,7 +195,6 @@ static long chan_do_vmem(struct QM_chan_req *q, int write)
 			break;
 		ua += n; ub += n; left -= n; done += n;
 	}
-	mmput(mm);
 	return done ? done : -EFAULT;
 }
 
@@ -235,19 +246,21 @@ static int chan_conn_fn(void *unused)
 			chan_detach();
 			continue;
 		}
-		if (g_proc) {
+		t = chan_get_conn_task();
+		if (t) {
 			/*
 			 * 客户端存活判定：-9 之后 PF_EXITING 只会挂很短时间，
 			 * 只看它会漏；同时看 pid_alive 与 mm，任一失效就断开，
 			 * 这样新客户端能立刻接上（旧代码最长要等 500ms 且可能永远接不上）。
 			 */
-			t = g_proc;   /* get_task_struct 保住引用，可安全读字段 */
 			if (!pid_alive(t) || (READ_ONCE(t->flags) & PF_EXITING)) {
+				put_task_struct(t);
 				pr_info("QM-chan: 客户端退出，断开\n");
 				chan_detach();
 				continue;
 			}
 			mm = get_task_mm(t);
+			put_task_struct(t);
 			if (!mm) {
 				pr_info("QM-chan: 客户端 mm 已退出，断开\n");
 				chan_detach();
@@ -299,13 +312,24 @@ static int chan_disp_fn(void *unused)
 	unsigned int idle = 0;
 
 	while (!kthread_should_stop() && !READ_ONCE(g_stop)) {
-		struct QM_chan_req *q = g_req;
+		struct QM_chan_req *q;
+		struct mm_struct *mm;
+		int used_mm = 0;
 
+		/*
+		 * 连空闲轮询也必须在 g_chan_ops_lock 下读取：detach 会在这把锁
+		 * 下 put_page 并把 g_req 置空，裸读 q->kernel 可能踩到已归还页。
+		 */
+		mutex_lock(&g_chan_ops_lock);
+		q = g_req;
+		mm = g_mm;
 		if (!q) {
+			mutex_unlock(&g_chan_ops_lock);
 			msleep(50);
 			continue;
 		}
 		if (!__atomic_load_n(&q->kernel, __ATOMIC_ACQUIRE)) {
+			mutex_unlock(&g_chan_ops_lock);
 			if (++idle > 4000) {
 				idle = 0;
 				/* wfe 让核进入低功耗等待，用户态 sev 可立即唤醒 */
@@ -317,17 +341,17 @@ static int chan_disp_fn(void *unused)
 			continue;
 		}
 		idle = 0;
-		/*
-		 * 与 chan_detach() 互斥：detach 只在拿到这把锁之后才 put_page，
-		 * 因此这里对 q 的读写一定发生在页仍然有效的时候。
-		 */
-		mutex_lock(&g_chan_ops_lock);
-		if (g_req != q) {
-			mutex_unlock(&g_chan_ops_lock);
-			continue;
-		}
 		__atomic_store_n(&q->kernel, 0, __ATOMIC_RELAXED);
-		chan_handle(q);
+		if (!mm) {
+			q->status = -ENODEV;
+		} else if (QM_kthread_use_mm(mm) != 0) {
+			q->status = -ENOSYS;
+		} else {
+			used_mm = 1;
+			chan_handle(q);
+		}
+		if (used_mm)
+			QM_kthread_unuse_mm(mm);
 		__atomic_store_n(&q->user, 1, __ATOMIC_RELEASE);
 		/* 通知可能在 wfe 里等待的用户态（对应 sev 指令） */
 		asm volatile("sev" ::: "memory");
@@ -390,9 +414,14 @@ int QM_chan_shared_state(void)
 
 void QM_chan_shared_info(struct QM_chan_info *out)
 {
+	struct task_struct *t;
+
 	if (!out)
 		return;
+	t = chan_get_conn_task();
 	out->page_va = g_page_va;
-	out->tgid = g_proc ? g_proc->tgid : -1;
+	out->tgid = t ? t->tgid : -1;
+	if (t)
+		put_task_struct(t);
 	out->alive = QM_chan_shared_state();
 }
