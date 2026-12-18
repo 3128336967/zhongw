@@ -8,8 +8,10 @@
 #define PH_VIEW_DATA       PAGE_HOOK_VIEW_DATA
 int  pagehook_module_init(void);
 void pagehook_module_exit(void);
-int  pagehook_install(struct mm_struct *mm, u64 addr, const u8 *patch, u32 patch_len);
+int  pagehook_install(struct mm_struct *mm, pid_t tgid, u64 addr,
+		      const u8 *patch, u32 patch_len);
 int  pagehook_remove(struct mm_struct *mm, u64 addr);
+void pagehook_release_tgid(pid_t tgid);
 int  pagehook_set_view(struct mm_struct *mm, u64 addr, u32 view);
 bool pagehook_page_armed(u64 addr);
 void pagehook_get_stat(PAGEHOOK_STAT *out);

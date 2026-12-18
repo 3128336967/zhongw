@@ -69,7 +69,7 @@ struct sm_region {
 	u64    size;
 	struct page **pages;
 	unsigned int nr_pages;
-	pid_t  owner_tgid;      /* 申请这块共享页的客户端，进程死了要整块回收 */
+	pid_t  owner_tgid;      /* 目标进程 tgid；目标失效时整块回收 */
 	int    inited;
 };
 static DEFINE_MUTEX(g_sm_lock);
@@ -87,14 +87,20 @@ static void sm_region_release(struct sm_region *r)
 
 	if (!r || !r->inited)
 		return;
-	if (r->target_mm && r->target_va && r->size)
-		(void)QM_unmap_in(r->target_mm,
-				    (unsigned long)r->target_va,
-				    (unsigned long)r->size);
-	if (r->caller_mm && r->caller_va && r->size)
-		(void)QM_unmap_in(r->caller_mm,
-				    (unsigned long)r->caller_va,
-				    (unsigned long)r->size);
+	if (r->target_mm) {
+		if (r->target_va && r->size)
+			(void)QM_unmap_in(r->target_mm,
+					  (unsigned long)r->target_va,
+					  (unsigned long)r->size);
+		mmput(r->target_mm);
+	}
+	if (r->caller_mm) {
+		if (r->caller_va && r->size)
+			(void)QM_unmap_in(r->caller_mm,
+					  (unsigned long)r->caller_va,
+					  (unsigned long)r->size);
+		mmput(r->caller_mm);
+	}
 	for (k = 0; k < r->nr_pages; ++k) {
 		if (r->pages && r->pages[k])
 			__free_page(r->pages[k]);
@@ -183,8 +189,8 @@ static int sm_remap_in(struct mm_struct *mm, unsigned long va,
 	return ret;
 }
 int sharemem_alloc(struct mm_struct *target_mm, struct mm_struct *caller_mm,
-		   u64 size, u32 prot, u64 *target_va_out, u64 *caller_va_out,
-		   u64 *size_out)
+		   pid_t owner_tgid, u64 size, u32 prot,
+		   u64 *target_va_out, u64 *caller_va_out, u64 *size_out)
 {
 	struct sm_region *r = NULL;
 	struct page **pages;
@@ -199,9 +205,17 @@ int sharemem_alloc(struct mm_struct *target_mm, struct mm_struct *caller_mm,
 	if (!len)
 		return -EINVAL;
 	nr = len >> PAGE_SHIFT;
+	if (!mmget_not_zero(target_mm))
+		return -ESRCH;
+	if (!mmget_not_zero(caller_mm)) {
+		mmput(target_mm);
+		return -ESRCH;
+	}
 	pages = kvcalloc(nr, sizeof(*pages), GFP_KERNEL);
-	if (!pages)
-		return -ENOMEM;
+	if (!pages) {
+		ret = -ENOMEM;
+		goto out_mm;
+	}
 	for (i = 0; i < nr; ++i) {
 		pages[i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
 		if (!pages[i]) {
@@ -253,7 +267,7 @@ int sharemem_alloc(struct mm_struct *target_mm, struct mm_struct *caller_mm,
 	r->size = len;
 	r->pages = pages;
 	r->nr_pages = nr;
-	r->owner_tgid = task_tgid_vnr(current);
+	r->owner_tgid = owner_tgid;
 	r->inited = 1;
 	mutex_unlock(&g_sm_lock);
 	if (target_va_out)
@@ -274,12 +288,18 @@ int sharemem_alloc(struct mm_struct *target_mm, struct mm_struct *caller_mm,
 	pr_info("[sharemem] alloc target=%llx caller=%llx size=%lu\n",
 		(unsigned long long)tva, (unsigned long long)cva, len);
 	return 0;
+out_mm:
+	mmput(target_mm);
+	mmput(caller_mm);
+	return ret;
 free_pages:
 	for (i = 0; i < nr; ++i) {
 		if (pages[i])
 			__free_page(pages[i]);
 	}
 	kvfree(pages);
+	mmput(target_mm);
+	mmput(caller_mm);
 	return ret;
 }
 int sharemem_free(struct mm_struct *target_mm, u64 target_va)
@@ -338,7 +358,7 @@ void sharemem_release_mm(struct mm_struct *mm)
 }
 
 /*
- * 客户端进程被杀（-9）时回收它申请的全部共享页。
+ * 目标进程被杀（-9）时回收挂在该目标上的全部共享页。
  * 不做这件事：8 个槽位只进不出，第 9 次 OP_MEM_ALLOC 恒 -ENOSPC；
  * 而且每块最多 64MB 的物理页 + 两侧 VMA 会一直留在内存里。
  */

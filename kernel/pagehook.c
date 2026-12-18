@@ -54,6 +54,7 @@ extern bool g_QM_unloading;
 #define PH_BAILOUT_WINDOW  (HZ / 4)
 struct ph_page {
 	struct mm_struct *mm;
+	pid_t   tgid;
 	u64     va_page;
 	struct page *orig_page;
 	struct page *shadow_page;
@@ -489,7 +490,7 @@ static int ph_mm_release_pre(struct kprobe *p, struct pt_regs *regs)
 		return 0;
 	for (i = 0; i < g_ph_page_cnt; ++i) {
 		struct ph_page *pp = &g_ph_pages[i];
-		if (!pp->inited)
+		if (!pp->inited || pp->mm != mm)
 			continue;
 		if (atomic_read(&pp->state) == PH_STATE_SHADOW)
 			ph_restore_pte(mm, pp);
@@ -568,7 +569,8 @@ static void ph_remove_hooks(void)
 		ph_probe_state = 0;
 	}
 }
-int pagehook_install(struct mm_struct *mm, u64 addr, const u8 *patch, u32 patch_len)
+int pagehook_install(struct mm_struct *mm, pid_t tgid, u64 addr,
+		     const u8 *patch, u32 patch_len)
 {
 	struct ph_page *pp = NULL;
 	struct page *opage;
@@ -642,7 +644,14 @@ int pagehook_install(struct mm_struct *mm, u64 addr, const u8 *patch, u32 patch_
 	ph_kunmap(src);
 	ph_kunmap(dst);
 	mmap_read_unlock(mm);
+	if (!mmget_not_zero(mm)) {
+		kh_put_page(spage);
+		kh_put_page(opage);
+		ret = -ESRCH;
+		goto out;
+	}
 	pp->mm = mm;
+	pp->tgid = tgid;
 	pp->va_page = page;
 	pp->orig_page = opage;
 	pp->shadow_page = spage;
@@ -660,8 +669,10 @@ int pagehook_install(struct mm_struct *mm, u64 addr, const u8 *patch, u32 patch_
 		g_ph_page_cnt = i + 1;
 	ret = ph_switch(mm, pp, PH_STATE_SHADOW);
 	if (ret) {
+		pp->inited = 0;
 		kh_put_page(spage);
 		kh_put_page(opage);
+		mmput(mm);
 		memset(pp, 0, sizeof(*pp));
 		if (g_ph_page_cnt == i + 1)
 			g_ph_page_cnt = i;
@@ -714,10 +725,21 @@ int pagehook_remove(struct mm_struct *mm, u64 addr)
 	if (g_ph_page_cnt <= 0) {
 		g_ph_page_cnt = 0;
 		g_ph_mm = NULL;
+	} else {
+		int j;
+
+		g_ph_mm = NULL;
+		for (j = 0; j < g_ph_page_cnt; ++j) {
+			if (g_ph_pages[j].inited) {
+				g_ph_mm = g_ph_pages[j].mm;
+				break;
+			}
+		}
 	}
 	mutex_unlock(&g_ph_lock);
 	if (g_ph_page_cnt == 0)
 		ph_remove_hooks();
+	mmput(mm);
 	return 0;
 }
 int pagehook_set_view(struct mm_struct *mm, u64 addr, u32 view)
@@ -741,6 +763,58 @@ int pagehook_set_view(struct mm_struct *mm, u64 addr, u32 view)
 	mutex_unlock(&g_ph_lock);
 	return ret;
 }
+
+/*
+ * 目标进程失效后回收它名下所有 pagehook 页：
+ * 每个 ph_page 持有一份 mmget，必须在 mm 真正释放前恢复 PTE、释放影子页
+ * 和 mm 引用，否则 mm 释放后卸载路径还会去解引用 pp->mm。
+ */
+void pagehook_release_tgid(pid_t tgid)
+{
+	struct mm_struct *dead[PH_MAX_PAGES];
+	int i, nd = 0;
+
+	if (tgid <= 0)
+		return;
+
+	mutex_lock(&g_ph_lock);
+	for (i = 0; i < g_ph_page_cnt; ++i) {
+		struct ph_page *pp = &g_ph_pages[i];
+
+		if (!pp->inited || pp->tgid != tgid)
+			continue;
+		if (ph_restore_pte(pp->mm, pp))
+			continue;
+		if (pp->shadow_page)
+			kh_put_page(pp->shadow_page);
+		if (pp->orig_page)
+			kh_put_page(pp->orig_page);
+		if (nd < PH_MAX_PAGES)
+			dead[nd++] = pp->mm;
+		memset(pp, 0, sizeof(*pp));
+	}
+	while (g_ph_page_cnt > 0 &&
+	       !g_ph_pages[g_ph_page_cnt - 1].inited)
+		g_ph_page_cnt--;
+	if (g_ph_page_cnt <= 0) {
+		g_ph_page_cnt = 0;
+		g_ph_mm = NULL;
+	} else {
+		g_ph_mm = NULL;
+		for (i = 0; i < g_ph_page_cnt; ++i) {
+			if (g_ph_pages[i].inited) {
+				g_ph_mm = g_ph_pages[i].mm;
+				break;
+			}
+		}
+	}
+	mutex_unlock(&g_ph_lock);
+	if (g_ph_page_cnt == 0)
+		ph_remove_hooks();
+	for (i = 0; i < nd; ++i)
+		mmput(dead[i]);
+}
+
 void pagehook_get_stat(PAGEHOOK_STAT *out)
 {
 	int i;
@@ -767,7 +841,8 @@ void pagehook_get_stat(PAGEHOOK_STAT *out)
 }
 void pagehook_module_exit(void)
 {
-	int i;
+	struct mm_struct *dead[PH_MAX_PAGES];
+	int i, nd = 0;
 	for (i = 0; i < g_ph_page_cnt; ++i) {
 		struct ph_page *pp = &g_ph_pages[i];
 		if (!pp->inited)
@@ -777,11 +852,15 @@ void pagehook_module_exit(void)
 			kh_put_page(pp->shadow_page);
 		if (pp->orig_page)
 			kh_put_page(pp->orig_page);
+		if (pp->mm && nd < PH_MAX_PAGES)
+			dead[nd++] = pp->mm;
 		memset(pp, 0, sizeof(*pp));
 	}
 	g_ph_page_cnt = 0;
 	g_ph_mm = NULL;
 	ph_remove_hooks();
+	for (i = 0; i < nd; ++i)
+		mmput(dead[i]);
 }
 int pagehook_module_init(void)
 {

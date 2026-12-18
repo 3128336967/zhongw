@@ -8,8 +8,8 @@
 int  sharemem_module_init(void);
 void sharemem_module_exit(void);
 int  sharemem_alloc(struct mm_struct *target_mm, struct mm_struct *caller_mm,
-		    u64 size, u32 prot, u64 *target_va_out, u64 *caller_va_out,
-		    u64 *size_out);
+		    pid_t owner_tgid, u64 size, u32 prot,
+		    u64 *target_va_out, u64 *caller_va_out, u64 *size_out);
 int  sharemem_free(struct mm_struct *target_mm, u64 target_va);
 void sharemem_release_mm(struct mm_struct *mm);
 /* 客户端进程退出时回收它申请的全部共享页（槽位 + VMA + 物理页） */

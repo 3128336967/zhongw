@@ -67,6 +67,7 @@ static void QM_target_cleanup(pid_t tgid)
 		return;
 	(void)uxn_release_pid(tgid);
 	(void)QM_pt_release_tgid(tgid);
+	(void)pagehook_release_tgid(tgid);
 	(void)sharemem_release_owner(tgid);
 	(void)QM_hide_reap();
 	ace_clear_pid();
@@ -411,7 +412,8 @@ static long dispatch_ioctl(unsigned int cmd, unsigned long arg)
 			QM_mmput(mm);
 			return -EFAULT;
 		}
-		ret = pagehook_install(mm, req.address, kbuf, req.patch_size);
+		ret = pagehook_install(mm, g_sess->tgid, req.address,
+				       kbuf, req.patch_size);
 		kfree(kbuf);
 		QM_mmput(mm);
 		return ret;
@@ -458,7 +460,7 @@ static long dispatch_ioctl(unsigned int cmd, unsigned long arg)
 		mm = session_get_mm(g_sess);
 		if (!mm)
 			return -ESRCH;
-		ret = sharemem_alloc(mm, current->mm,
+		ret = sharemem_alloc(mm, current->mm, g_sess->tgid,
 				     req.size, req.protection, &tva, &cva, &sz);
 		QM_mmput(mm);
 		if (ret)
