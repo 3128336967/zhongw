@@ -40,5 +40,6 @@ struct ipibp_stat {
 int  ipibp_init(void);
 void ipibp_exit(void);
 long ipibp_control(void __user *uarg);
+void ipibp_ptrace_clear_all(void);
 
 #endif

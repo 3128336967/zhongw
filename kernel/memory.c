@@ -42,13 +42,36 @@
 static struct QM_phys_map QM_map_phys(phys_addr_t pa, size_t size)
 {
 	struct QM_phys_map m = { .area = NULL, .addr = NULL };
-	unsigned long addr, end;
-	int ret;
 	pa &= PAGE_MASK;
 	size = PAGE_ALIGN(size);
 	if (!size)
 		return m;
 	if (!QM_pa_is_ram(pa))
+		return m;
+	/*
+	 * RAM 页已经在 TTBR1 线性映射中。直接 __va() 访问，不再为每个目标
+	 * 用户物理页建立 VM_IOREMAP/vmalloc 映射：PUBG 内核辅助分析中已明确
+	 * 点出，反作弊可以在内核侧监控 ioremap 指向用户物理页的行为；同时
+	 * 这也省掉每页 get_vm_area + ioremap_page_range + vunmap 的开销。
+	 * 设备/非 RAM 物理页在本函数开头已由 QM_pa_is_ram() 拒绝。
+	 */
+	m.addr = __va(pa);
+	return m;
+}
+/*
+ * 仅内核 text patching 使用独立可写映射：text 的直接映射在部分内核上
+ * 被 mark_rodata_ro() 设为只读，不能直接 __va 写入。此路径映射的是内核
+ * text 物理页，不是目标用户页，不用于 PUBGM 目标内存读写。
+ */
+static struct QM_phys_map QM_map_phys_ioremap(phys_addr_t pa, size_t size)
+{
+	struct QM_phys_map m = { .area = NULL, .addr = NULL };
+	unsigned long addr, end;
+	int ret;
+
+	pa &= PAGE_MASK;
+	size = PAGE_ALIGN(size);
+	if (!size || !QM_pa_is_ram(pa))
 		return m;
 	m.area = QM_get_vm_area_caller(size, VM_IOREMAP, VMALLOC_START, VMALLOC_END,
 					__builtin_return_address(0));
@@ -620,7 +643,7 @@ int QM_patch_kernel_text(unsigned long va, const void *buf, size_t len)
 		size_t chunk = min((size_t)len, (size_t)(PAGE_SIZE - off));
 		if (QM_va_to_pa(page_va, &pa))
 			return -EFAULT;
-		m = QM_map_phys(pa, PAGE_SIZE);
+		m = QM_map_phys_ioremap(pa, PAGE_SIZE);
 		if (!m.addr) {
 			pr_err("QM: patch map pa=%pa failed va=%lx\n",
 			       &pa, va);
@@ -1015,7 +1038,7 @@ void QM_map_cache_get_stats(struct QM_map_stats *out)
 		return;
 	mutex_lock(&g_map_mutex);
 	for (i = 0; i < QM_MAP_SLOTS; i++)
-		if (g_map_slots[i].area)
+		if (g_map_slots[i].addr)
 			used++;
 	mutex_unlock(&g_map_mutex);
 	out->reads = (uint64_t)atomic64_read(&g_stat_reads);
@@ -1037,7 +1060,7 @@ static void *QM_slot_lookup_locked(phys_addr_t pa_page)
 	unsigned long now = jiffies;
 	struct QM_map_slot *s = QM_slot_of(pa_page);
 	struct QM_phys_map m;
-	if (s->area) {
+	if (s->addr) {
 		if (s->pa == pa_page && !time_after(now, s->stamp + QM_MAP_TTL)) {
 			s->stamp = now;
 			atomic64_inc(&g_stat_hits);
@@ -1061,7 +1084,7 @@ static void *QM_slot_peek_locked(phys_addr_t pa_page)
 	unsigned long now = jiffies;
 	struct QM_map_slot *s = QM_slot_of(pa_page);
 
-	if (s->area && s->pa == pa_page && !time_after(now, s->stamp + QM_MAP_TTL)) {
+	if (s->addr && s->pa == pa_page && !time_after(now, s->stamp + QM_MAP_TTL)) {
 		s->stamp = now;
 		atomic64_inc(&g_stat_hits);
 		return s->addr;

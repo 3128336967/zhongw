@@ -124,7 +124,14 @@ int emo_vm_init(void)
 	pr_info("[emo_vm] span=%lluB img=%uB secs=%u relocs=%u ext=%u batch=%px\n",
 		size, emo_img_len, emo_sec_cnt, emo_rel_cnt, emo_ext_cnt,
 		emo_batch_fn);
-	return emo_batch_fn ? 0 : -ENOENT;
+	if (!emo_batch_fn) {
+		for (i = 0; i < ARRAY_SIZE(emo_base); i++)
+			emo_base[i] = 0;
+		QM_exec_free(emo_img_mem);
+		emo_img_mem = NULL;
+		return -ENOENT;
+	}
+	return 0;
 }
 void emo_vm_exit(void)
 {

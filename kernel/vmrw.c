@@ -4,6 +4,7 @@
 #include <linux/uaccess.h>
 #include <linux/highmem.h>
 #include <linux/version.h>
+#include <asm/memory.h>
 
 #include "vmrw.h"
 #include "memory.h"
@@ -16,7 +17,8 @@ static long vmrw_one_page_read(struct mm_struct *mm, u64 va, u8 *dst, size_t n)
 	phys_addr_t pa;
 	void *kva;
 
-	if (QM_va_to_pa((unsigned long)va, &pa) != 0 || !QM_pa_is_ram(pa))
+	pa = translate_linear_address(mm, (unsigned long)va);
+	if (!pa || !QM_pa_is_ram(pa))
 		return -EAGAIN;
 	if (!QM_pa_is_user_data(pa))
 		return -EFAULT;
@@ -33,7 +35,8 @@ static long vmrw_one_page_write(struct mm_struct *mm, u64 va, const u8 *src, siz
 	phys_addr_t pa;
 	void *kva;
 
-	if (QM_va_to_pa((unsigned long)va, &pa) != 0 || !QM_pa_is_ram(pa))
+	pa = translate_linear_address(mm, (unsigned long)va);
+	if (!pa || !QM_pa_is_ram(pa))
 		return -EAGAIN;
 	if (!QM_pa_may_write(pa))
 		return -EFAULT;

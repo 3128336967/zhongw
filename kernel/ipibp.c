@@ -7,6 +7,9 @@
 #include <linux/uaccess.h>
 #include <linux/version.h>
 #include <linux/atomic.h>
+#include <linux/ptrace.h>
+#include <linux/uio.h>
+#include <linux/pid.h>
 #include <asm/sysreg.h>
 #include <asm/ptrace.h>
 #include "compat.h"
@@ -17,6 +20,63 @@
 #define PFX "[QM-ipibp] "
 #define IPIBP_MDSCR_MDE		(1ULL << 13)
 #define IPIBP_MDSCR_KDE		(1ULL << 15)
+#define IPIBP_HWREG_MAX		16
+
+#ifndef PTRACE_GETREGSET
+#define PTRACE_GETREGSET		0x4204
+#endif
+#ifndef PTRACE_SETREGSET
+#define PTRACE_SETREGSET		0x4205
+#endif
+#ifndef NT_ARM_HW_BREAK
+#define NT_ARM_HW_BREAK		0x402
+#endif
+#ifndef NT_ARM_HW_WATCH
+#define NT_ARM_HW_WATCH		0x403
+#endif
+
+struct ipibp_hwdebug_reg {
+	u64 addr;
+	u32 ctrl;
+	u32 pad;
+};
+
+struct ipibp_user_hwdebug_state {
+	u32 dbg_info;
+	u32 pad;
+	struct ipibp_hwdebug_reg regs[IPIBP_HWREG_MAX];
+};
+
+/* 按目标 TID 保存“虚拟调试寄存器账本”，仅用于 ptrace 读写。 */
+struct ipibp_pt_ledger {
+	u32 used;
+	pid_t tid;
+	pid_t owner;
+	struct ipibp_user_hwdebug_state br;
+	struct ipibp_user_hwdebug_state wr;
+};
+
+#define IPIBP_PT_LEDGERS	64
+
+struct ipibp_pt_work {
+	u8 is_get;
+	u8 is_set;
+	u8 watch;
+	u32 tid;
+	u32 owner;
+	void __user *ubuf;
+	size_t len;
+	struct ipibp_user_hwdebug_state orig;
+};
+
+static DEFINE_SPINLOCK(g_pt_lock);
+static struct ipibp_pt_ledger g_pt_ledgers[IPIBP_PT_LEDGERS];
+static bool g_pt_hook;
+static bool ptrace_hide = true;
+static int ipibp_hw_num(bool watch);
+module_param(ptrace_hide, bool, 0644);
+MODULE_PARM_DESC(ptrace_hide,
+		 "1=对 ptrace 虚拟化 NT_ARM_HW_BREAK/WATCH 调试寄存器(默认)");
 
 struct ipibp_point {
 	u64 addr;
@@ -308,7 +368,8 @@ static int ipibp_program(int slot, bool on)
 {
 	int cpu, ret = 0;
 
-	if (slot < 0 || slot >= IPIBP_MAX_POINTS)
+	if (slot < 0 || slot >= IPIBP_MAX_POINTS ||
+	    slot >= ipibp_hw_num(false))
 		return -EINVAL;
 	for_each_online_cpu(cpu) {
 		int r = ipibp_cpu_wr(cpu, IPIBP_IDX_BVR + slot, g_pts[slot].addr);
@@ -348,6 +409,196 @@ static noinline int ipibp_dbg_pre(struct kprobe *kp, struct pt_regs *regs)
 	return 0;
 }
 
+static int ipibp_hw_num(bool watch)
+{
+	u64 id = read_sysreg(id_aa64dfr0_el1);
+	int n = watch ? (((id >> 20) & 0xf) + 1) : (((id >> 12) & 0xf) + 1);
+
+	if (n < 1)
+		n = 1;
+	if (n > IPIBP_HWREG_MAX)
+		n = IPIBP_HWREG_MAX;
+	return n;
+}
+
+static struct ipibp_pt_ledger *
+ipibp_ledger_get_locked(pid_t tid, pid_t owner, bool create)
+{
+	struct ipibp_pt_ledger *l;
+	int i, free_idx = -1;
+
+	for (i = 0; i < IPIBP_PT_LEDGERS; i++) {
+		l = &g_pt_ledgers[i];
+		if (l->used && l->tid == tid) {
+			if (owner && l->owner != owner) {
+				memset(l, 0, sizeof(*l));
+				l->used = 1;
+				l->tid = tid;
+				l->owner = owner;
+			}
+			return l;
+		}
+		if (!l->used && free_idx < 0)
+			free_idx = i;
+	}
+	if (!create || free_idx < 0)
+		return NULL;
+	l = &g_pt_ledgers[free_idx];
+	memset(l, 0, sizeof(*l));
+	l->used = 1;
+	l->tid = tid;
+	l->owner = owner;
+	return l;
+}
+
+void ipibp_ptrace_clear_all(void)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&g_pt_lock, flags);
+	memset(g_pt_ledgers, 0, sizeof(g_pt_ledgers));
+	spin_unlock_irqrestore(&g_pt_lock, flags);
+}
+
+static int ipibp_pt_count(const struct ipibp_user_hwdebug_state *st)
+{
+	int i, n = 0;
+
+	for (i = 0; i < IPIBP_HWREG_MAX; i++)
+		if (st->regs[i].addr)
+			n++;
+	return n;
+}
+
+/*
+ * PUBGM/ACE 通过 ptrace(PTRACE_GETREGSET, tid, NT_ARM_HW_BREAK/WATCH)
+ * 查“有没有人提前下硬件断点”，并提供 6 个占满、写 7 个触发 ENOSPC、
+ * 写后读回一致等检查。这里给每个 TID 维护一套虚拟账本：
+ *   - SET：先保存用户请求，再把用户缓冲清零交给内核，真实硬件断点不被改写；
+ *   - GET：内核先填真实值，返回前用账本覆盖 dbg_regs[]，保留内核 dbg_info；
+ *   - 写超过物理上限时返回 -ENOSPC，行为与原生内核一致；
+ *   - perf_event_open 不拦截，反作弊自己的触发器测试继续走真实硬件。
+ * QM 自己通过 IPIBP/其他路径下的硬件断点不会出现在账本里。
+ */
+static int ipibp_pt_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct ipibp_pt_work *w = (struct ipibp_pt_work *)ri->data;
+	struct pt_regs *ur;
+	struct iovec iov;
+	unsigned long request, note;
+	long pid;
+	size_t len;
+
+	if (READ_ONCE(g_QM_unloading) || !READ_ONCE(g_reg))
+		return 1;
+	ur = (struct pt_regs *)regs->regs[0];
+	if (!ur || !user_mode(ur))
+		return 1;
+	request = ur->regs[0];
+	if (request != PTRACE_GETREGSET && request != PTRACE_SETREGSET)
+		return 1;
+	note = ur->regs[2];
+	if (note != NT_ARM_HW_BREAK && note != NT_ARM_HW_WATCH)
+		return 1;
+	pid = (long)ur->regs[1];
+	if (pid < 0 || !ur->regs[3])
+		return 1;
+	if (QM_copy_from_user_nofault(&iov, (void __user *)ur->regs[3],
+				      sizeof(iov)))
+		return 1;
+	if (!iov.iov_base || iov.iov_len < 8)
+		return 1;
+	len = iov.iov_len;
+	if (len > sizeof(struct ipibp_user_hwdebug_state))
+		len = sizeof(struct ipibp_user_hwdebug_state);
+
+	memset(w, 0, sizeof(*w));
+	w->is_get = (request == PTRACE_GETREGSET);
+	w->is_set = (request == PTRACE_SETREGSET);
+	w->watch = (note == NT_ARM_HW_WATCH);
+	w->ubuf = iov.iov_base;
+	w->len = len;
+	w->tid = pid ? (u32)pid : (u32)task_pid_vnr(current);
+	w->owner = (u32)task_tgid_vnr(current);
+
+	if (w->is_set) {
+		struct ipibp_user_hwdebug_state zero;
+
+		if (QM_copy_from_user_nofault(&w->orig, w->ubuf, w->len))
+			return 1;
+		memset(&zero, 0, sizeof(zero));
+		/* 保留 dbg_info/pad，只清掉断点槽位，避免内核校验头字段 */
+		zero.dbg_info = w->orig.dbg_info;
+		zero.pad = w->orig.pad;
+		if (QM_copy_to_user_nofault(w->ubuf, &zero, w->len))
+			return 1;
+	}
+	return 0;
+}
+
+static int ipibp_pt_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct ipibp_pt_work *w = (struct ipibp_pt_work *)ri->data;
+	struct ipibp_hwdebug_reg fake[IPIBP_HWREG_MAX];
+	struct ipibp_pt_ledger *l;
+	struct ipibp_user_hwdebug_state *src;
+	unsigned long flags;
+	long ret;
+	int count, max;
+	size_t n;
+
+	ret = (long)regs->regs[0];
+	if (w->is_set && w->len)
+		(void)QM_copy_to_user_nofault(w->ubuf, &w->orig, w->len);
+	if (ret)
+		return 0;
+
+	if (w->is_get) {
+		spin_lock_irqsave(&g_pt_lock, flags);
+		l = ipibp_ledger_get_locked(w->tid, w->owner, true);
+		if (!l) {
+			spin_unlock_irqrestore(&g_pt_lock, flags);
+			return 0;
+		}
+		src = w->watch ? &l->wr : &l->br;
+		memcpy(fake, src->regs, sizeof(fake));
+		spin_unlock_irqrestore(&g_pt_lock, flags);
+		if (w->len > 8) {
+			n = w->len - 8;
+			if (n > sizeof(fake))
+				n = sizeof(fake);
+			(void)QM_copy_to_user_nofault((u8 __user *)w->ubuf + 8,
+						     fake, n);
+		}
+		return 0;
+	}
+
+	if (w->is_set) {
+		count = ipibp_pt_count(&w->orig);
+		max = ipibp_hw_num(w->watch);
+		if (count > max) {
+			regs->regs[0] = (unsigned long)-ENOSPC;
+			return 0;
+		}
+		spin_lock_irqsave(&g_pt_lock, flags);
+		l = ipibp_ledger_get_locked(w->tid, w->owner, true);
+		if (l) {
+			src = w->watch ? &l->wr : &l->br;
+			*src = w->orig;
+		}
+		spin_unlock_irqrestore(&g_pt_lock, flags);
+	}
+	return 0;
+}
+
+static struct kretprobe g_pt_krp = {
+	.kp.symbol_name = "__arm64_sys_ptrace",
+	.entry_handler = ipibp_pt_entry,
+	.handler = ipibp_pt_ret,
+	.data_size = sizeof(struct ipibp_pt_work),
+	.maxactive = 64,
+};
+
 long ipibp_control(void __user *uarg)
 {
 	struct ipibp_req req;
@@ -361,7 +612,8 @@ long ipibp_control(void __user *uarg)
 
 	switch (req.action) {
 	case IPIBP_ACT_SET:
-		if (req.slot >= IPIBP_MAX_POINTS)
+		if (req.slot >= IPIBP_MAX_POINTS ||
+		    req.slot >= ipibp_hw_num(false))
 			return -EINVAL;
 		g_pts[req.slot].addr = req.addr;
 		g_pts[req.slot].ctl = req.ctl ? req.ctl : IPIBP_BCR_PMC;
@@ -370,13 +622,15 @@ long ipibp_control(void __user *uarg)
 		ipibp_prime_all();
 		return ipibp_program(req.slot, true);
 	case IPIBP_ACT_ENABLE:
-		if (req.slot >= IPIBP_MAX_POINTS)
+		if (req.slot >= IPIBP_MAX_POINTS ||
+		    req.slot >= ipibp_hw_num(false))
 			return -EINVAL;
 		g_pts[req.slot].on = true;
 		ipibp_prime_all();
 		return ipibp_program(req.slot, true);
 	case IPIBP_ACT_DISABLE:
-		if (req.slot >= IPIBP_MAX_POINTS)
+		if (req.slot >= IPIBP_MAX_POINTS ||
+		    req.slot >= ipibp_hw_num(false))
 			return -EINVAL;
 		g_pts[req.slot].on = false;
 		return ipibp_program(req.slot, false);
@@ -409,6 +663,7 @@ long ipibp_control(void __user *uarg)
 int ipibp_init(void)
 {
 	memset(&g_pts, 0, sizeof(g_pts));
+	memset(g_pt_ledgers, 0, sizeof(g_pt_ledgers));
 
 	memset(&g_dbg_kp, 0, sizeof(g_dbg_kp));
 	g_dbg_kp.symbol_name = "do_debug_exception";
@@ -417,9 +672,18 @@ int ipibp_init(void)
 		pr_warn(PFX "do_debug_exception 挂不上, 命中将无法记录\n");
 		g_dbg_kp.addr = NULL;
 	}
+	if (ptrace_hide) {
+		int r = register_kretprobe(&g_pt_krp);
+
+		if (r)
+			pr_warn(PFX "ptrace hwbp hide kretprobe failed: %d\n", r);
+		else
+			g_pt_hook = true;
+	}
 	WRITE_ONCE(g_reg, true);
 	g_ipibp_inited = true;
-	pr_info(PFX "IPI 断点就绪, cpu=%d\n", num_online_cpus());
+	pr_info(PFX "IPI 断点就绪, cpu=%d hwbp_hide=%d/%d\n",
+		num_online_cpus(), (int)ptrace_hide, (int)g_pt_hook);
 	return 0;
 }
 
@@ -431,6 +695,11 @@ void ipibp_exit(void)
 		return;
 	g_ipibp_inited = false;
 	WRITE_ONCE(g_reg, false);
+	if (g_pt_hook) {
+		unregister_kretprobe(&g_pt_krp);
+		g_pt_hook = false;
+	}
+	ipibp_ptrace_clear_all();
 	if (g_dbg_kp.addr) {
 		unregister_kprobe(&g_dbg_kp);
 		g_dbg_kp.addr = NULL;

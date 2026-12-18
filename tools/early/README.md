@@ -2,6 +2,9 @@
 
 更新：2026-12-19。以下为公开资料解读 + 当前 QM 代码落地情况。
 
+内存读写（物理页路径/ioremap/GUP）与硬件断点（ptrace 调试寄存器五步检查/
+perf_event）专项见 [PUBGM-memory-breakpoint.md](PUBGM-memory-breakpoint.md)。
+
 ## 1. 最直接的 OEM 检测：ColorOS `oplus_kernel_security_check`
 
 一加/OPPO ColorOS 的内核 SecureGuard 模块（`oplus_secure_guard_new`）包含

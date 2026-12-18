@@ -74,6 +74,7 @@ static void QM_target_cleanup(pid_t tgid)
 	ace_clear_pid();
 	touch_release_all();
 	(void)ks_api_ksgyro_disable();
+	ipibp_ptrace_clear_all();
 	QMcfg_forget_pid(tgid);
 }
 
