@@ -8,8 +8,15 @@
 #include <linux/dcache.h>
 #include <linux/err.h>
 #include <linux/file.h>
-#include <uapi/linux/pidfd.h>
+#include <linux/fcntl.h>
 #include <uapi/linux/resource.h>
+
+#ifndef PIDFD_NONBLOCK
+#define PIDFD_NONBLOCK O_NONBLOCK
+#endif
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0) && !defined(PIDFD_THREAD)
+#define PIDFD_THREAD O_EXCL
+#endif
 #include <linux/string.h>
 #include <linux/slab.h>
 #include <linux/limits.h>
