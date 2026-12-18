@@ -581,6 +581,7 @@ int pagehook_install(struct mm_struct *mm, pid_t tgid, u64 addr,
 	u32 off = addr & ~PAGE_MASK;
 	int i, ret = 0;
 	struct page *spage;
+	bool remove_hooks = false;
 	if (!mm || !patch || !patch_len || patch_len > PH_PATCH_MAX)
 		return -EINVAL;
 	if (off + patch_len > PAGE_SIZE)
@@ -596,6 +597,12 @@ int pagehook_install(struct mm_struct *mm, pid_t tgid, u64 addr,
 		    g_ph_pages[i].mm == mm) {
 			mutex_unlock(&g_ph_lock);
 			pagehook_remove(mm, addr);
+			/* 替换唯一页时 remove 会拆掉异常入口，需在装新页前恢复 */
+			if (!ph_kp_el0_reg && !QM_el0t_installed()) {
+				ret = ph_install_hooks();
+				if (ret)
+					return ret;
+			}
 			mutex_lock(&g_ph_lock);
 			break;
 		}
@@ -685,9 +692,13 @@ int pagehook_install(struct mm_struct *mm, pid_t tgid, u64 addr,
 		goto out;
 	}
 	pr_err("[pagehook] install va=%llx len=%u switch=ok\n",
-		(unsigned long long)addr, patch_len);
+	       (unsigned long long)addr, patch_len);
 out:
+	if (ret && g_ph_page_cnt == 0)
+		remove_hooks = true;
 	mutex_unlock(&g_ph_lock);
+	if (remove_hooks)
+		ph_remove_hooks();
 	return ret;
 }
 int pagehook_remove(struct mm_struct *mm, u64 addr)
