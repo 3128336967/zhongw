@@ -27,6 +27,8 @@
 #include <linux/limits.h>
 #include <linux/pid.h>
 #include <linux/sched/task.h>
+#include <linux/cred.h>
+#include <linux/posix-timers.h>
 #include <asm/ptrace.h>
 #include "process.h"
 #include "compat.h"
@@ -43,10 +45,17 @@ MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
 #define MAX_HIDDEN_PIDS  64
 static char  hidden_files[MAX_HIDDEN_FILES][NAME_MAX];
 static struct dentry *hidden_file_dirs[MAX_HIDDEN_FILES];
+static u8    hidden_file_modes[MAX_HIDDEN_FILES];
 static int   hidden_file_count = 0;
 static pid_t hidden_pids[MAX_HIDDEN_PIDS];
 static int   hidden_pid_count = 0;
 static const char dot_name[] = ".";
+#define HIDE_FILE_ALL       0
+#define HIDE_FILE_UNTRUSTED 1
+static bool hide_caller_untrusted(void)
+{
+	return __kuid_val(current_euid()) >= 10000;
+}
 static bool hide_enable = true;
 module_param_named(hide_enable, hide_enable, bool, 0644);
 MODULE_PARM_DESC(hide_enable, "1=启用文件/进程隐藏(默认), 0=只登记不挂探针");
@@ -57,6 +66,8 @@ MODULE_PARM_DESC(hide_mode,
 #define HIDE_MAX_PROBES 3
 static struct kprobe kp_filldir[HIDE_MAX_PROBES];
 static int kp_filldir_n;
+static struct kprobe kp_proc_lookup;
+static int kp_proc_lookup_reg;
 u64 g_QM_hide_hits;
 u64 g_QM_hide_calls;
 u64 g_QM_hide_entry;
@@ -64,6 +75,7 @@ int g_QM_hide_probes;
 static int g_pid_probe_count;
 static int filldir64_pre_handler(struct kprobe *p, struct pt_regs *regs);
 static int hide_gd_install(void);
+static int hide_lookup_install(void);
 static int ensure_registered(void)
 {
 	static const char *const cands[] = { "filldir64", "filldir",
@@ -72,14 +84,17 @@ static int ensure_registered(void)
 	int i;
 	if (!READ_ONCE(hide_enable))
 		return 0;
-	if (READ_ONCE(hide_mode) == 2)
-		return hide_gd_install();
 	if (READ_ONCE(hide_mode) <= 0)
 		return 0;
-	if (kp_filldir_n)
-		return 0;
-	ret = -ENOENT;
-	for (i = 0; i < (int)ARRAY_SIZE(cands); i++)
+	if (READ_ONCE(hide_mode) == 2) {
+		ret = hide_gd_install();
+		i = hide_lookup_install();
+		g_QM_hide_probes = hide_gd_n + kp_filldir_n +
+				   kp_proc_lookup_reg + g_pid_probe_count;
+		return ret ? ret : i;
+	}
+	ret = kp_filldir_n ? 0 : -ENOENT;
+	for (i = 0; i < (int)ARRAY_SIZE(cands) && !kp_filldir_n; i++)
 	{
 		struct kprobe *kp;
 		if (kp_filldir_n >= HIDE_MAX_PROBES)
@@ -101,8 +116,10 @@ static int ensure_registered(void)
 			memset(kp, 0, sizeof(*kp));
 		}
 	}
-	g_QM_hide_probes = kp_filldir_n + g_pid_probe_count;
-	return ret;
+	i = hide_lookup_install();
+	g_QM_hide_probes = hide_gd_n + kp_filldir_n +
+			   kp_proc_lookup_reg + g_pid_probe_count;
+	return ret ? ret : i;
 }
 static bool name_is_hidden_file(const char *name, int namlen,
 				const struct dentry *dir, bool check_dir)
@@ -112,6 +129,9 @@ static bool name_is_hidden_file(const char *name, int namlen,
 	{
 		if (namlen == (int)strlen(hidden_files[i]) &&
 		    strncmp(name, hidden_files[i], namlen) == 0) {
+			if (hidden_file_modes[i] == HIDE_FILE_UNTRUSTED &&
+			    !hide_caller_untrusted())
+				continue;
 			if (!check_dir)
 				return true;
 			if (!hidden_file_dirs[i])
@@ -151,7 +171,7 @@ static bool hide_pid_matches(pid_t pid)
 	return hidden;
 }
 
-static bool name_is_hidden_pid(const char *name, int namlen)
+static bool parse_pid_name(const char *name, int namlen, pid_t *out)
 {
 	pid_t v = 0;
 	int i;
@@ -168,7 +188,23 @@ static bool name_is_hidden_pid(const char *name, int namlen)
 			return false;
 		v = v * 10 + d;
 	}
-	return pid_is_hidden(v);
+	*out = v;
+	return true;
+}
+
+static bool name_is_hidden_pid(const char *name, int namlen)
+{
+	pid_t v;
+
+	return parse_pid_name(name, namlen, &v) && pid_is_hidden(v);
+}
+
+/* lookup/revalidate 可能拿到线程 TID，按线程组判断。 */
+static bool name_is_hidden_task(const char *name, int namlen)
+{
+	pid_t v;
+
+	return parse_pid_name(name, namlen, &v) && hide_pid_matches(v);
 }
 static int filldir64_pre_handler(struct kprobe *p, struct pt_regs *regs)
 {
@@ -199,10 +235,70 @@ static int filldir64_pre_handler(struct kprobe *p, struct pt_regs *regs)
 	}
 	return 0;
 }
+
+/*
+ * 文件隐藏目前只影响 readdir；PUBGM 会直接 open/access 已知的
+ * /proc/oplus_*、/proc/inte_* 等路径。proc 文件的 lookup 命中时直接
+ * 返回 -ENOENT，使 readdir 之外的直接访问也隐藏。
+ */
+static int proc_lookup_pre_handler(struct kprobe *p, struct pt_regs *regs)
+{
+	const struct dentry *dentry;
+
+	(void)p;
+#if defined(CONFIG_ARM64)
+	dentry = (const struct dentry *)regs->regs[1];
+#elif defined(CONFIG_X86_64)
+	dentry = (const struct dentry *)regs->rsi;
+#else
+	return 0;
+#endif
+	if (!dentry || !name_is_hidden_file(dentry->d_name.name,
+					    dentry->d_name.len,
+					    dentry->d_parent, true))
+		return 0;
+	g_QM_hide_hits++;
+#if defined(CONFIG_ARM64)
+	regs->regs[0] = (unsigned long)ERR_PTR(-ENOENT);
+	regs->pc = regs->regs[30];
+#elif defined(CONFIG_X86_64)
+	{
+		unsigned long ra = *(unsigned long *)regs->sp;
+
+		regs->sp += sizeof(unsigned long);
+		regs->ip = ra;
+	}
+	regs->ax = (unsigned long)ERR_PTR(-ENOENT);
+#endif
+	return 1;
+}
+
+static int hide_lookup_install(void)
+{
+	int ret;
+
+	if (kp_proc_lookup_reg)
+		return 0;
+	memset(&kp_proc_lookup, 0, sizeof(kp_proc_lookup));
+	kp_proc_lookup.symbol_name = "proc_lookup";
+	kp_proc_lookup.pre_handler = proc_lookup_pre_handler;
+	ret = register_kprobe(&kp_proc_lookup);
+	if (ret == 0) {
+		kp_proc_lookup_reg = 1;
+		pr_info("[QM-hide] kprobe 挂在 proc_lookup addr=%px\n",
+			kp_proc_lookup.addr);
+		return 0;
+	}
+	pr_info("[QM-hide] kprobe 挂 proc_lookup 失败 %d\n", ret);
+	memset(&kp_proc_lookup, 0, sizeof(kp_proc_lookup));
+	return ret;
+}
+
 struct hide_gd_args {
 	void __user *buf;
 	unsigned int count;
 	int fd;
+	struct file *file;
 };
 #define HIDE_GD_MAX 3
 static struct kretprobe hide_gd_krp[HIDE_GD_MAX];
@@ -219,13 +315,19 @@ static int hide_gd_entry_ptregs(struct kretprobe_instance *ri,
 	struct hide_gd_args *a = (void *)ri->data;
 	struct pt_regs *uregs;
 
+	a->buf = NULL;
+	a->count = 0;
+	a->fd = -1;
+	a->file = NULL;
 	g_QM_hide_entry++;
 	uregs = (struct pt_regs *)regs->regs[0];
 	if (!uregs || !hide_kernel_ptr(uregs))
-		return 0;
+		return 1;
 	a->buf = (void __user *)uregs->regs[1];
 	a->count = (unsigned int)uregs->regs[2];
 	a->fd = (int)uregs->regs[0];
+	if (READ_ONCE(hidden_file_count) && a->fd >= 0)
+		a->file = fget((unsigned int)a->fd);
 	return 0;
 }
 
@@ -235,10 +337,16 @@ static int hide_gd_entry_direct(struct kretprobe_instance *ri,
 {
 	struct hide_gd_args *a = (void *)ri->data;
 
+	a->buf = NULL;
+	a->count = 0;
+	a->fd = -1;
+	a->file = NULL;
 	g_QM_hide_entry++;
 	a->buf = (void __user *)regs->regs[1];
 	a->count = (unsigned int)regs->regs[2];
 	a->fd = (int)regs->regs[0];
+	if (READ_ONCE(hidden_file_count) && a->fd >= 0)
+		a->file = fget((unsigned int)a->fd);
 	return 0;
 }
 static int hide_gd_validate(void __user *buf, long n, bool *valid,
@@ -280,24 +388,21 @@ static int hide_gd_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct hide_gd_args *a = (void *)ri->data;
 	long n = (long)regs_return_value(regs);
-	struct file *file;
-	struct dentry *dir = NULL;
+	struct file *file = a->file;
+	const struct dentry *dir = NULL;
 	unsigned long rpos = 0, wpos = 0;
 	bool valid = false;
 	int hidden;
+	a->file = NULL;
 	g_QM_hide_calls++;
+	if (file && file->f_path.dentry)
+		dir = file->f_path.dentry;
 	if (n <= 0 || !a->buf)
-		return 0;
+		goto out;
 	if (!READ_ONCE(hidden_file_count))
-		return 0;
+		goto out;
 	if (current->tgid <= 1)
-		return 0;
-	file = fget(a->fd);
-	if (file) {
-		if (file->f_path.dentry)
-			dir = dget(file->f_path.dentry);
-		fput(file);
-	}
+		goto out;
 	hidden = hide_gd_validate(a->buf, n, &valid, dir);
 	if (!valid || hidden == 0)
 		goto out;
@@ -331,8 +436,8 @@ static int hide_gd_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 	}
 	kh_regs_set_return_value(regs, wpos);
 out:
-	if (dir)
-		dput(dir);
+	if (file)
+		fput(file);
 	return 0;
 }
 static const struct {
@@ -371,7 +476,8 @@ static int hide_gd_install(void)
 			krp->kp.addr = NULL;
 		}
 	}
-	g_QM_hide_probes = hide_gd_n + kp_filldir_n + g_pid_probe_count;
+	g_QM_hide_probes = hide_gd_n + kp_filldir_n + kp_proc_lookup_reg +
+			   g_pid_probe_count;
 	return hide_gd_n ? 0 : -ENOENT;
 }
 
@@ -483,8 +589,8 @@ static int qm_pid_lookup_pre(struct kprobe *p, struct pt_regs *regs)
 #else
 	return 0;
 #endif
-	if (!dentry || !name_is_hidden_pid(dentry->d_name.name,
-					   dentry->d_name.len))
+	if (!dentry || !name_is_hidden_task(dentry->d_name.name,
+					    dentry->d_name.len))
 		return 0;
 	g_QM_hide_hits++;
 #if defined(CONFIG_ARM64)
@@ -497,7 +603,7 @@ static int qm_pid_lookup_pre(struct kprobe *p, struct pt_regs *regs)
 		regs->sp += sizeof(unsigned long);
 		regs->ip = ra;
 	}
-	regs->di = (unsigned long)ERR_PTR(-ENOENT);
+	regs->ax = (unsigned long)ERR_PTR(-ENOENT);
 #endif
 	return 1;
 }
@@ -517,8 +623,8 @@ static int qm_pid_revalidate_pre(struct kprobe *p, struct pt_regs *regs)
 #else
 	return 0;
 #endif
-	if (!dentry || !name_is_hidden_pid(dentry->d_name.name,
-					   dentry->d_name.len))
+	if (!dentry || !name_is_hidden_task(dentry->d_name.name,
+					    dentry->d_name.len))
 		return 0;
 	g_QM_hide_hits++;
 #if defined(CONFIG_ARM64)
@@ -531,7 +637,7 @@ static int qm_pid_revalidate_pre(struct kprobe *p, struct pt_regs *regs)
 		regs->sp += sizeof(unsigned long);
 		regs->ip = ra;
 	}
-	regs->di = 0;
+	regs->ax = 0;
 #endif
 	return 1;
 }
@@ -599,6 +705,21 @@ static int qm_clock_gettime_pre(struct kprobe *p, struct pt_regs *regs)
 		return 0;
 	g_QM_hide_hits++;
 	return qm_skip_syscall(regs, -EINVAL);
+}
+
+/* timer_create 走同一套编码 PID 的 CPU clockid 路径。 */
+static int qm_posix_cpu_timer_create_pre(struct kprobe *p,
+					 struct pt_regs *regs)
+{
+	struct k_itimer *timer = (struct k_itimer *)regs->regs[0];
+
+	(void)p;
+	if (!timer || !qm_pid_clock_hidden(timer->it_clock))
+		return 0;
+	g_QM_hide_hits++;
+	regs->regs[0] = (unsigned long)-EINVAL;
+	regs->pc = regs->regs[30];
+	return 1;
 }
 
 static int qm_cgroup_seqfile_show_pre(struct kprobe *p, struct pt_regs *regs)
@@ -815,6 +936,7 @@ static struct kprobe g_pid_pidfd_kp;
 static struct kprobe g_pid_getpriority_kp;
 static struct kprobe g_pid_clock_gettime_kp;
 static struct kprobe g_pid_clock_getres_kp;
+static struct kprobe g_pid_posix_timer_kp;
 static struct kprobe g_pid_cgroup_kp;
 static struct kprobe g_pid_binder_kp;
 static struct kprobe g_pid_fcntl_kp;
@@ -823,6 +945,7 @@ static int g_pid_pidfd_reg;
 static int g_pid_getpriority_reg;
 static int g_pid_clock_gettime_reg;
 static int g_pid_clock_getres_reg;
+static int g_pid_posix_timer_reg;
 static int g_pid_cgroup_reg;
 static int g_pid_binder_reg;
 static int g_pid_fcntl_reg;
@@ -921,6 +1044,19 @@ static int ensure_pid_registered(void)
 			g_pid_clock_getres_kp.addr = NULL;
 		}
 	}
+	if (!g_pid_posix_timer_reg) {
+		memset(&g_pid_posix_timer_kp, 0,
+		       sizeof(g_pid_posix_timer_kp));
+		g_pid_posix_timer_kp.symbol_name = "posix_cpu_timer_create";
+		g_pid_posix_timer_kp.pre_handler =
+			qm_posix_cpu_timer_create_pre;
+		if (register_kprobe(&g_pid_posix_timer_kp) == 0)
+			g_pid_posix_timer_reg = 1;
+		else {
+			pr_info("[QM-hide] posix_cpu_timer_create 挂不上\n");
+			g_pid_posix_timer_kp.addr = NULL;
+		}
+	}
 	if (!g_pid_cgroup_reg) {
 		memset(&g_pid_cgroup_kp, 0, sizeof(g_pid_cgroup_kp));
 		g_pid_cgroup_kp.symbol_name = "cgroup_seqfile_show";
@@ -972,10 +1108,12 @@ static int ensure_pid_registered(void)
 #if defined(CONFIG_ARM64)
 	g_pid_probe_count += g_pid_pidfd_reg + g_pid_getpriority_reg +
 			     g_pid_clock_gettime_reg + g_pid_clock_getres_reg +
+			     g_pid_posix_timer_reg +
 			     g_pid_cgroup_reg + g_pid_binder_reg +
 			     g_pid_fcntl_reg + g_pid_fcntl_sys_reg;
 #endif
-	g_QM_hide_probes = hide_gd_n + kp_filldir_n + g_pid_probe_count;
+	g_QM_hide_probes = hide_gd_n + kp_filldir_n + kp_proc_lookup_reg +
+			   g_pid_probe_count;
 	return g_pid_probe_count ? 0 : -ENOENT;
 }
 
@@ -983,7 +1121,7 @@ int QM_hide_mode_get(void)
 {
 	return READ_ONCE(hide_mode);
 }
-int hide_file(const char *path)
+static int hide_file_mode(const char *path, u8 mode)
 {
 	const char *base;
 	struct dentry *dir = NULL;
@@ -1003,12 +1141,16 @@ int hide_file(const char *path)
 	for (i = 0; i < hidden_file_count; i++)
 		if (!strcmp(hidden_files[i], base) &&
 		    hidden_file_dirs[i] == dir) {
+			if (mode == HIDE_FILE_ALL ||
+			    hidden_file_modes[i] == HIDE_FILE_ALL)
+				hidden_file_modes[i] = HIDE_FILE_ALL;
 			if (dir)
 				dput(dir);
 			return ensure_registered();
 		}
 	strncpy(hidden_files[hidden_file_count], base, NAME_MAX - 1);
 	hidden_file_dirs[hidden_file_count] = dir;
+	hidden_file_modes[hidden_file_count] = mode;
 	hidden_file_count++;
 	ret = ensure_registered();
 	if (ret)
@@ -1018,6 +1160,16 @@ enospc:
 	if (dir)
 		dput(dir);
 	return -ENOSPC;
+}
+
+int hide_file(const char *path)
+{
+	return hide_file_mode(path, HIDE_FILE_ALL);
+}
+
+int hide_file_untrusted(const char *path)
+{
+	return hide_file_mode(path, HIDE_FILE_UNTRUSTED);
 }
 int hide_process(pid_t pid)
 {
@@ -1108,6 +1260,10 @@ int unhide_all(void)
 		unregister_kprobe(&g_pid_clock_getres_kp);
 		g_pid_clock_getres_reg = 0;
 	}
+	if (g_pid_posix_timer_reg) {
+		unregister_kprobe(&g_pid_posix_timer_kp);
+		g_pid_posix_timer_reg = 0;
+	}
 	if (g_pid_cgroup_reg) {
 		unregister_kprobe(&g_pid_cgroup_kp);
 		g_pid_cgroup_reg = 0;
@@ -1133,6 +1289,10 @@ int unhide_all(void)
 	}
 	while (kp_filldir_n > 0)
 		unregister_kprobe(&kp_filldir[--kp_filldir_n]);
+	if (kp_proc_lookup_reg) {
+		unregister_kprobe(&kp_proc_lookup);
+		kp_proc_lookup_reg = 0;
+	}
 	g_QM_hide_probes = 0;
 	for (i = 0; i < hidden_file_count; i++) {
 		if (hidden_file_dirs[i]) {
@@ -1141,6 +1301,7 @@ int unhide_all(void)
 		}
 	}
 	memset(hidden_files, 0, sizeof(hidden_files));
+	memset(hidden_file_modes, 0, sizeof(hidden_file_modes));
 	memset(hidden_pids, 0, sizeof(hidden_pids));
 	hidden_file_count = 0;
 	hidden_pid_count = 0;

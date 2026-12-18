@@ -147,7 +147,8 @@ MODULE_PARM_DESC(chan_install, "0=不安装任何 hook 1=安装通道(默认)");
 static int hook_engine = 4;
 module_param(hook_engine, int, 0644);
 MODULE_PARM_DESC(hook_engine,
-	"3=改写 sys_call_table(默认,最彻底) 1=仅kretprobe 2=仅内联 0=表->内联->kprobe");
+	"4/0=rethook->inline->kretprobe(默认4) 3=改写 sys_call_table"
+	"(ColorOS/和平精英完整性检测会哈希该表,慎用) 2=仅内联 1=仅kretprobe");
 
 static int hook_kprobe_fb = 1;
 module_param(hook_kprobe_fb, int, 0644);

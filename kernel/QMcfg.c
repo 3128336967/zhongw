@@ -10,6 +10,7 @@
 #include "ace.h"
 #include "kgsl.h"
 extern int hide_file(const char *path);
+extern int hide_file_untrusted(const char *path);
 extern int hide_process(pid_t pid);
 static bool cfg_hide_driver = true;
 static bool cfg_hide_pid = true;
@@ -17,7 +18,8 @@ static bool cfg_hide_gpu = true;
 static bool cfg_oppo_backdoor = true;
 static bool cfg_force_load = true;
 static char *cfg_oppo_procs = "oplus_mem,oplus_nvme,oplus_health,oplus_vooc,"
-			      "hmbird_pid,hmbird_tgid,hbp_pid,onepower";
+			      "hmbird_pid,hmbird_tgid,hbp_pid,onepower,"
+			      "inte_ko,inte_systbl,inte_status";
 module_param_named(hide_driver, cfg_hide_driver, bool, 0444);
 module_param_named(hide_pid, cfg_hide_pid, bool, 0444);
 module_param_named(hide_gpu, cfg_hide_gpu, bool, 0444);
@@ -127,7 +129,7 @@ static void QMcfg_hide_oppo_procs(void)
 		n = snprintf(path, sizeof(path), "/proc/%s", tok);
 		if (n <= 0 || n >= (int)sizeof(path))
 			continue;
-		if (hide_file(path) == 0)
+		if (hide_file_untrusted(path) == 0)
 			cnt++;
 	}
 	kfree(buf);

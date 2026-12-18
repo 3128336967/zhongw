@@ -220,8 +220,11 @@ static int paras_uring_entry(struct kretprobe_instance *ri, struct pt_regs *regs
 {
 	struct pt_regs *ur = paras_uregs(regs);
 	u64 *save = (u64 *)ri->data;
+
+	save[0] = 0;
+	save[1] = 0;
 	if (!ur)
-		return 0;
+		return 1;
 	save[0] = ur->regs[4];
 	save[1] = ur->regs[5];
 	return 0;
