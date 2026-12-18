@@ -165,7 +165,7 @@ def main():
             continue
         plain = open(path, 'rb').read()
         # 先 gzip 再加密：ko 里大量符号表/模板可压到 1/3 左右，
-        # 设备侧解压后再 insmod，加载行为与未压缩完全一致
+        # 设备侧解压后直接 init_module，加载行为与未压缩完全一致
         packed = gzip.compress(plain, 9)
         nonce = os.urandom(12)
         cipher = chacha20_xor(packed, KEY, nonce)

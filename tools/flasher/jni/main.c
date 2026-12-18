@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/types.h>
+#include <sys/syscall.h>
 
 #include "loader.h"
 #include "payload.h"
@@ -400,10 +401,52 @@ static void dump_dmesg(void)
 	run(argv);
 }
 
+static unsigned char *read_file_all(const char *path, size_t *len_out)
+{
+	FILE *fp;
+	long sz;
+	unsigned char *buf;
+
+	*len_out = 0;
+	fp = fopen(path, "rb");
+	if (!fp)
+		return NULL;
+	if (fseek(fp, 0, SEEK_END) != 0) {
+		fclose(fp);
+		return NULL;
+	}
+	sz = ftell(fp);
+	if (sz <= 0) {
+		fclose(fp);
+		errno = EINVAL;
+		return NULL;
+	}
+	if (fseek(fp, 0, SEEK_SET) != 0) {
+		fclose(fp);
+		return NULL;
+	}
+	buf = malloc((size_t)sz);
+	if (!buf) {
+		fclose(fp);
+		return NULL;
+	}
+	if (fread(buf, 1, (size_t)sz, fp) != (size_t)sz) {
+		free(buf);
+		fclose(fp);
+		return NULL;
+	}
+	fclose(fp);
+	*len_out = (size_t)sz;
+	return buf;
+}
+
 int main(int argc, char **argv)
 {
 	const char *ko = find_ko_path(argc, argv);
 	bool ko_given = (ko != NULL);
+	unsigned char *image = NULL;
+	size_t image_len = 0;
+	bool from_payload = false;
 	struct cfg c;
 	char line[64];
 
@@ -433,24 +476,42 @@ int main(int argc, char **argv)
 	}
 
 	/*
-	 * 默认走通用载荷；没有显式给 ko、或给的 ko 不存在时，从内嵌载荷解出来。
-	 * 启动器带 --auth <blob> 时 argc 会大于 3，不能再用 argc 判断。
+	 * 默认把内嵌载荷直接解到内存里，用 init_module 加载，不写 .ko 文件。
+	 * 只有显式传入一个存在的 ko 路径时，才读那个文件。启动器带 --auth <blob>
+	 * 时 argc 会大于 3，不能再用 argc 判断。
 	 */
-	bool embedded = (QM_payload_cnt > 0 &&
-			 (!ko_given || access(ko, R_OK) != 0));
-	QM_payload_set_family("");
-	if (embedded) {
-		int prc = QM_payload_extract(ko);
+	if (QM_payload_cnt > 0 && (!ko_given || access(ko, R_OK) != 0)) {
+		int prc;
 
-		if (prc != WPE_OK && prc != WPE_NO_PAYLOAD)
-			k_warn("内嵌载荷没解出来 rc=%d, 试现成文件", prc);
+		QM_payload_set_family("");
+		prc = QM_payload_get_image(&image, &image_len);
+		if (prc == WPE_OK) {
+			from_payload = true;
+		} else if (prc != WPE_NO_PAYLOAD) {
+			k_warn("内嵌载荷没解出来 rc=%d", prc);
+		}
 	}
 
-	if (access(ko, R_OK) != 0) {
-		k_err("找不到 %s (%s)", ko, strerror(errno));
-		return 1;
+	if (!image) {
+		if (!ko_given || access(ko, R_OK) != 0) {
+			if (ko_given)
+				k_err("找不到 %s (%s)", ko, strerror(errno));
+			else
+				k_err("没有可用的内嵌载荷");
+			return 1;
+		}
+		image = read_file_all(ko, &image_len);
+		if (!image) {
+			k_err("读取 %s 失败: %s", ko, strerror(errno));
+			return 1;
+		}
+		from_payload = false;
 	}
-	k_info("目标: %s", ko);
+
+	if (from_payload)
+		k_info("目标: 内嵌载荷（内存加载，%zu 字节，不落盘）", image_len);
+	else
+		k_info("目标: %s（内存读取，%zu 字节）", ko, image_len);
 
 	cfg_defaults(&c);
 
@@ -488,24 +549,18 @@ int main(int argc, char **argv)
 		QM_payload_set_family(use_vivo ? "vivo" : "");
 		if (use_vivo) {
 			k_dim("将刷入 VIVO/iQOO 专用驱动");
-			if (embedded) {
-				char tmp[1024];
-				int n = snprintf(tmp, sizeof(tmp), "%s.new", ko);
+			if (from_payload) {
+				unsigned char *new_image = NULL;
+				size_t new_len = 0;
+				int prc = QM_payload_get_image(&new_image, &new_len);
 
-				if (n > 0 && (size_t)n < sizeof(tmp)) {
-					int prc = QM_payload_extract(tmp);
-
-					if (prc == WPE_OK) {
-						if (rename(tmp, ko) != 0) {
-							k_warn("替换 %s 失败: %s", ko, strerror(errno));
-							unlink(tmp);
-						}
-					} else {
-						unlink(tmp);
-						k_warn("专用驱动切换失败 rc=%d, 保留已解出的驱动", prc);
-					}
+				if (prc == WPE_OK) {
+					memset(image, 0, image_len);
+					free(image);
+					image = new_image;
+					image_len = new_len;
 				} else {
-					k_warn("ko 路径过长, 无法切换专用驱动");
+					k_warn("专用驱动切换失败 rc=%d, 保留当前驱动", prc);
 				}
 			}
 		} else {
@@ -610,56 +665,50 @@ do_load:
 	}
 
 	{
-		char a_hd[32], a_hp[32], a_hg[32], a_ob[32], a_fl[32], a_gy[32];
-		char a_ps[32], a_kp[320], a_tr[32], a_tc[32], a_tm[32];
-		char a_il[32], a_ci[32];
-		char *ins[16];
-		int rc;
+		char params[1024];
+		const char *module_path = from_payload ? "" : ko;
+		int n;
 
-		snprintf(a_hd, sizeof(a_hd), "hide_driver=%d",   c.hide_driver);
-		snprintf(a_hp, sizeof(a_hp), "hide_pid=%d",      c.hide_pid);
-		snprintf(a_hg, sizeof(a_hg), "hide_gpu=%d",      c.hide_gpu);
-		snprintf(a_ob, sizeof(a_ob), "oppo_backdoor=%d", c.oppo_backdoor);
-		snprintf(a_fl, sizeof(a_fl), "force_load=%d",    c.force_load);
-		snprintf(a_gy, sizeof(a_gy), "gyro=%d",          c.gyro);
-		snprintf(a_ps, sizeof(a_ps), "paras=%s",
-			 kParasArg[(c.paras >= 0 && c.paras < PARAS_CNT) ? c.paras : 0]);
-		snprintf(a_tr, sizeof(a_tr), "transport=%d",     c.transport ? c.transport : 1);
-		snprintf(a_tc, sizeof(a_tc), "touch=%d",          c.touch ? 1 : 0);
-		snprintf(a_tm, sizeof(a_tm), "touch_mode=%d",     c.touch ? (c.touch_mode ? 1 : 0) : 0);
-		snprintf(a_kp, sizeof(a_kp), "ko_path=%s",       ko);
 		/*
 		 * 必须显式传这两项：
 		 *   init_level   默认 0 → 只做符号解析，通道/子系统全不启动；
 		 *   chan_install 默认 0 → 一个 hook 都不装。
-		 * 两条合起来就是“insmod 成功但用户态永远连不上”。
+		 * 两条合起来就是“模块加载成功但用户态永远连不上”。
+		 *
+		 * 内嵌载荷没有磁盘文件，ko_path 传空串，驱动不会去 hide 一个不存在的文件。
+		 * 当前模块没有 gyro 模块参数（陀螺仪由 ks_gyro_init 在 init 时自动注册），
+		 * 传入 gyro= 会被内核判为 Unknown parameter 导致加载失败。
+		 * 这里列出的参数名必须都在各 .ko 的 .modinfo 里，CI 有检查。
 		 */
-		snprintf(a_il, sizeof(a_il), "init_level=3");
-		snprintf(a_ci, sizeof(a_ci), "chan_install=1");
-
-		ins[0]  = "insmod";
-		ins[1]  = (char *)ko;
-		ins[2]  = a_hd;
-		ins[3]  = a_hp;
-		ins[4]  = a_hg;
-		ins[5]  = a_ob;
-		ins[6]  = a_fl;
-		ins[7]  = a_gy;
-		ins[8]  = a_ps;
-		ins[9]  = a_tr;
-		ins[10] = a_tc;
-		ins[11] = a_tm;
-		ins[12] = a_kp;
-		ins[13] = a_il;
-		ins[14] = a_ci;
-		ins[15] = NULL;
-
-		rc = run(ins);
-		if (rc != 0) {
-			k_err("刷入失败 rc=%d, 下面看内核原因", rc);
-			dump_dmesg();
-			return rc;
+		n = snprintf(params, sizeof(params),
+			     "hide_driver=%d hide_pid=%d hide_gpu=%d oppo_backdoor=%d "
+			     "force_load=%d paras=%s transport=%d touch=%d "
+			     "touch_mode=%d ko_path=%s init_level=3 chan_install=1",
+			     c.hide_driver, c.hide_pid, c.hide_gpu, c.oppo_backdoor,
+			     c.force_load,
+			     kParasArg[(c.paras >= 0 && c.paras < PARAS_CNT) ? c.paras : 0],
+			     c.transport ? c.transport : 1,
+			     c.touch ? 1 : 0,
+			     c.touch ? (c.touch_mode ? 1 : 0) : 0,
+			     module_path);
+		if (n < 0 || (size_t)n >= sizeof(params)) {
+			k_err("模块参数过长");
+			return 1;
 		}
+
+		/* 直接把内存里的模块镜像交给内核，不经过 insmod，也不写 .ko */
+		if (syscall(SYS_init_module, image, (unsigned long)image_len, params) != 0) {
+			int err = errno;
+
+			k_err("刷入失败: init_module: %s (errno=%d)", strerror(err), err);
+			dump_dmesg();
+			return 1;
+		}
+
+		memset(image, 0, image_len);
+		free(image);
+		image = NULL;
+		image_len = 0;
 	}
 
 	{

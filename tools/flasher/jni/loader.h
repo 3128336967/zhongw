@@ -1,7 +1,9 @@
 #ifndef _LOADER_H_
 #define _LOADER_H_
 
-int QM_payload_extract(const char *dest);
+#include <stddef.h>
+
+int QM_payload_get_image(unsigned char **buf, size_t *len);
 
 #define WPE_OK          0
 #define WPE_NO_PAYLOAD  (-1)

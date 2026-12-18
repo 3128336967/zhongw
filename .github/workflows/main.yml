@@ -1083,6 +1083,30 @@ jobs:
           pattern: QM-*
           path: dist
 
+      - name: Verify module parameters used by flasher
+        shell: bash
+        run: |
+          set -eu
+          MI=$(mktemp)
+          trap 'rm -f "$MI"' EXIT
+          count=0
+          for ko in $(find dist -name '*.ko' -type f | sort); do
+            count=$((count + 1))
+            readelf -p .modinfo "$ko" > "$MI" 2>/dev/null || true
+            for p in hide_driver hide_pid hide_gpu oppo_backdoor force_load \
+                     paras transport touch touch_mode ko_path init_level chan_install; do
+              if ! grep -aq "parmtype=$p:" "$MI"; then
+                echo "::error::$ko 不支持 flasher 传入的模块参数 $p"
+                exit 1
+              fi
+            done
+          done
+          if [ "$count" -eq 0 ]; then
+            echo "::error::dist 里没有找到 .ko，无法校验模块参数"
+            exit 1
+          fi
+          echo "[OK] $count 个模块都支持 flasher 传入的全部参数"
+
       - name: List payload sources
         run: find dist -name '*.ko' -type f | sort
 
@@ -1143,7 +1167,7 @@ jobs:
             sudo apt-get install -y --no-install-recommends zlib1g-dev
           fi
 
-      - name: Self test unpack path
+      - name: Self test in-memory unpack
         shell: bash
         run: |
           set -eu
@@ -1168,21 +1192,20 @@ jobs:
           n=0
           for ROW in "${PAYLOADS[@]}"; do
             IFS=$'\t' read -r KV FAM <<< "$ROW"
-            OUT="/tmp/selftest-$KV.ko"
-            if ! QM_KVER_FORCE="$KV" /tmp/wt "$OUT" "$FAM" >"/tmp/wt-$KV.log" 2>&1; then
+            if ! QM_KVER_FORCE="$KV" /tmp/wt "$FAM" >"/tmp/wt-$KV.log" 2>&1; then
               echo "::error::$KV 解包失败"
               cat "/tmp/wt-$KV.log"
               exit 1
             fi
-            if ! head -c 4 "$OUT" | od -An -tx1 | grep -q '7f 45 4c 46'; then
-              echo "::error::$KV 解出来不是 ELF"
+            if ! grep -q 'ELF' "/tmp/wt-$KV.log"; then
+              echo "::error::$KV 内存镜像不是 ELF"
               cat "/tmp/wt-$KV.log"
               exit 1
             fi
-            echo "  [OK] $KV ($FAM) -> $(stat -c%s "$OUT") 字节"
+            echo "  [OK] $KV ($FAM) $(tail -n 1 "/tmp/wt-$KV.log")"
             n=$((n + 1))
           done
-          echo "[OK] $n 条载荷全部解包为 ELF"
+          echo "[OK] $n 条载荷全部在内存中解成 ELF"
 
       - name: Upload flasher
         uses: actions/upload-artifact@v4
