@@ -15,6 +15,8 @@
 
 #include <linux/types.h>
 
+#define QM_ETM_IO_MAX (1024 * 1024)
+
 struct QM_etm_stat {
 	int   active;
 	int   cpu;

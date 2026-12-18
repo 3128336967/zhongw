@@ -54,7 +54,7 @@ int QM_ghost_reserve(pid_t tgid, u64 size, u64 near, u64 *base_out)
 	unsigned long base;
 	int i, r;
 
-	if (!size || size > (16UL << 20))
+	if (!size || size > QM_GHOST_MAX_SIZE)
 		return -EINVAL;
 
 	mm = QM_get_mm_by_tgid(tgid, &task);
@@ -109,7 +109,7 @@ int QM_ghost_write(u64 base, const void *data, size_t size)
 {
 	int i;
 
-	if (!data || !size)
+	if (!data || !size || size > QM_GHOST_MAX_SIZE)
 		return -EINVAL;
 
 	mutex_lock(&g_ghost_lock);
@@ -118,7 +118,9 @@ int QM_ghost_write(u64 base, const void *data, size_t size)
 
 		if (!e->used)
 			continue;
-		if (base < e->base || base + size > e->base + e->size)
+		if (base < e->base || size > e->size)
+			continue;
+		if (base - e->base > e->size - size)
 			continue;
 		if (!QM_write_process_va(e->mm, (uintptr_t)base, data, size)) {
 			mutex_unlock(&g_ghost_lock);

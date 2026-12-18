@@ -17,7 +17,6 @@
 #include "auth_payload_c.h"
 
 #define CFG_PATH       "/data/local/tmp/QM.cfg"
-#define KO_DEFAULT     "/data/local/tmp/QM.ko"
 #define MOD_NAME       "QM"
 
 #define K_RST "\033[0m"
@@ -54,23 +53,6 @@ static const char *find_auth_blob(int argc, char **argv)
 		}
 		if (!strncmp(argv[i], "--auth=", 7))
 			return argv[i] + 7;
-	}
-	return NULL;
-}
-
-/* ko 路径 = 第一个非 --auth 参数；没有返回 NULL */
-static const char *find_ko_path(int argc, char **argv)
-{
-	int i;
-
-	for (i = 1; i < argc; i++) {
-		if (!strcmp(argv[i], "--auth")) {
-			i++;
-			continue;
-		}
-		if (!strncmp(argv[i], "--auth=", 7))
-			continue;
-		return argv[i];
 	}
 	return NULL;
 }
@@ -401,57 +383,12 @@ static void dump_dmesg(void)
 	run(argv);
 }
 
-static unsigned char *read_file_all(const char *path, size_t *len_out)
-{
-	FILE *fp;
-	long sz;
-	unsigned char *buf;
-
-	*len_out = 0;
-	fp = fopen(path, "rb");
-	if (!fp)
-		return NULL;
-	if (fseek(fp, 0, SEEK_END) != 0) {
-		fclose(fp);
-		return NULL;
-	}
-	sz = ftell(fp);
-	if (sz <= 0) {
-		fclose(fp);
-		errno = EINVAL;
-		return NULL;
-	}
-	if (fseek(fp, 0, SEEK_SET) != 0) {
-		fclose(fp);
-		return NULL;
-	}
-	buf = malloc((size_t)sz);
-	if (!buf) {
-		fclose(fp);
-		return NULL;
-	}
-	if (fread(buf, 1, (size_t)sz, fp) != (size_t)sz) {
-		free(buf);
-		fclose(fp);
-		return NULL;
-	}
-	fclose(fp);
-	*len_out = (size_t)sz;
-	return buf;
-}
-
 int main(int argc, char **argv)
 {
-	const char *ko = find_ko_path(argc, argv);
-	bool ko_given = (ko != NULL);
 	unsigned char *image = NULL;
 	size_t image_len = 0;
-	bool from_payload = false;
 	struct cfg c;
 	char line[64];
-
-	if (!ko)
-		ko = KO_DEFAULT;
 
 	banner(argc, argv);
 
@@ -466,7 +403,7 @@ int main(int argc, char **argv)
 		}
 		self[n] = 0;
 		snprintf(cmd, sizeof(cmd), "%s", self);
-		/* 不能只带 ko：--auth <blob> 丢了会被驱动自己判成未授权 */
+		/* su 重执行时必须把 --auth <blob> 一起带过去 */
 		for (int i = 1; i < argc; i++)
 			append_quoted_arg(cmd, sizeof(cmd), argv[i]);
 		k_warn("需要 root, 尝试 su");
@@ -476,42 +413,20 @@ int main(int argc, char **argv)
 	}
 
 	/*
-	 * 默认把内嵌载荷直接解到内存里，用 init_module 加载，不写 .ko 文件。
-	 * 只有显式传入一个存在的 ko 路径时，才读那个文件。启动器带 --auth <blob>
-	 * 时 argc 会大于 3，不能再用 argc 判断。
+	 * 刷入器完全本地化：只使用内嵌载荷，解到内存后直接 init_module。
+	 * 不接受外部 ko 路径，也不写任何 .ko 文件。
 	 */
-	if (QM_payload_cnt > 0 && (!ko_given || access(ko, R_OK) != 0)) {
+	{
 		int prc;
 
 		QM_payload_set_family("");
 		prc = QM_payload_get_image(&image, &image_len);
-		if (prc == WPE_OK) {
-			from_payload = true;
-		} else if (prc != WPE_NO_PAYLOAD) {
-			k_warn("内嵌载荷没解出来 rc=%d", prc);
-		}
-	}
-
-	if (!image) {
-		if (!ko_given || access(ko, R_OK) != 0) {
-			if (ko_given)
-				k_err("找不到 %s (%s)", ko, strerror(errno));
-			else
-				k_err("没有可用的内嵌载荷");
+		if (prc != WPE_OK) {
+			k_err("内嵌载荷没解出来 rc=%d", prc);
 			return 1;
 		}
-		image = read_file_all(ko, &image_len);
-		if (!image) {
-			k_err("读取 %s 失败: %s", ko, strerror(errno));
-			return 1;
-		}
-		from_payload = false;
 	}
-
-	if (from_payload)
-		k_info("目标: 内嵌载荷（内存加载，%zu 字节，不落盘）", image_len);
-	else
-		k_info("目标: %s（内存读取，%zu 字节）", ko, image_len);
+	k_info("目标: 内嵌驱动（内存加载，%zu 字节，不落盘）", image_len);
 
 	cfg_defaults(&c);
 
@@ -549,7 +464,7 @@ int main(int argc, char **argv)
 		QM_payload_set_family(use_vivo ? "vivo" : "");
 		if (use_vivo) {
 			k_dim("将刷入 VIVO/iQOO 专用驱动");
-			if (from_payload) {
+			{
 				unsigned char *new_image = NULL;
 				size_t new_len = 0;
 				int prc = QM_payload_get_image(&new_image, &new_len);
@@ -666,7 +581,6 @@ do_load:
 
 	{
 		char params[1024];
-		const char *module_path = from_payload ? "" : ko;
 		int n;
 
 		/*
@@ -675,7 +589,6 @@ do_load:
 		 *   chan_install 默认 0 → 一个 hook 都不装。
 		 * 两条合起来就是“模块加载成功但用户态永远连不上”。
 		 *
-		 * 内嵌载荷没有磁盘文件，ko_path 传空串，驱动不会去 hide 一个不存在的文件。
 		 * 当前模块没有 gyro 模块参数（陀螺仪由 ks_gyro_init 在 init 时自动注册），
 		 * 传入 gyro= 会被内核判为 Unknown parameter 导致加载失败。
 		 * 这里列出的参数名必须都在各 .ko 的 .modinfo 里，CI 有检查。
@@ -683,14 +596,13 @@ do_load:
 		n = snprintf(params, sizeof(params),
 			     "hide_driver=%d hide_pid=%d hide_gpu=%d oppo_backdoor=%d "
 			     "force_load=%d paras=%s transport=%d touch=%d "
-			     "touch_mode=%d ko_path=%s init_level=3 chan_install=1",
+			     "touch_mode=%d init_level=3 chan_install=1",
 			     c.hide_driver, c.hide_pid, c.hide_gpu, c.oppo_backdoor,
 			     c.force_load,
 			     kParasArg[(c.paras >= 0 && c.paras < PARAS_CNT) ? c.paras : 0],
 			     c.transport ? c.transport : 1,
 			     c.touch ? 1 : 0,
-			     c.touch ? (c.touch_mode ? 1 : 0) : 0,
-			     module_path);
+			     c.touch ? (c.touch_mode ? 1 : 0) : 0);
 		if (n < 0 || (size_t)n >= sizeof(params)) {
 			k_err("模块参数过长");
 			return 1;

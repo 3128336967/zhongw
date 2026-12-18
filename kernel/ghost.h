@@ -12,6 +12,8 @@
 
 #include <linux/types.h>
 
+#define QM_GHOST_MAX_SIZE (16UL << 20)
+
 struct QM_ghost_info {
 	int      active;
 	int      tgid;

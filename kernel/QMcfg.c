@@ -16,7 +16,6 @@ static bool cfg_hide_pid = true;
 static bool cfg_hide_gpu = true;
 static bool cfg_oppo_backdoor = true;
 static bool cfg_force_load = true;
-static char *cfg_ko_path = "/data/local/tmp/QM.ko";
 static char *cfg_oppo_procs = "oplus_mem,oplus_nvme,oplus_health,oplus_vooc,"
 			      "hmbird_pid,hmbird_tgid,hbp_pid,onepower";
 module_param_named(hide_driver, cfg_hide_driver, bool, 0444);
@@ -24,7 +23,6 @@ module_param_named(hide_pid, cfg_hide_pid, bool, 0444);
 module_param_named(hide_gpu, cfg_hide_gpu, bool, 0444);
 module_param_named(oppo_backdoor, cfg_oppo_backdoor, bool, 0444);
 module_param_named(force_load, cfg_force_load, bool, 0444);
-module_param_named(ko_path, cfg_ko_path, charp, 0444);
 module_param_named(oppo_procs, cfg_oppo_procs, charp, 0444);
 static bool  g_gpu_hooked;
 static pid_t g_bound_tgid;
@@ -141,10 +139,6 @@ int QMcfg_init(void)
 		"oppo_backdoor=%d force_load=%d\n",
 		(int)cfg_hide_driver, (int)cfg_hide_pid, (int)cfg_hide_gpu,
 		(int)cfg_oppo_backdoor, (int)cfg_force_load);
-	if (cfg_hide_driver && cfg_ko_path && cfg_ko_path[0]) {
-		int ret = hide_file(cfg_ko_path);
-		pr_info("[QM-cfg] hide_file(%s)=%d\n", cfg_ko_path, ret);
-	}
 	QMcfg_hide_oppo_procs();
 	return 0;
 }

@@ -43,6 +43,7 @@ char g_QM_diag_cb[192] = "clonebp: uninit";
 char g_QM_diag_ph[192] = "pagehook: uninit";
 char g_QM_diag_sm[192] = "sharemem: uninit";
 static struct driver_session *g_sess;
+static bool g_empty_init;
 
 extern int  QM_hide_reap(void);
 extern void touch_release_all(void);
@@ -520,125 +521,155 @@ static long dispatch_ioctl(unsigned int cmd, unsigned long arg)
 	case OP_UDP_STOP:
 		return ks_api_udp_stop();
 	case OP_PT_ADD: {
-		PT_REQUEST *r = (PT_REQUEST *)arg;
+		PT_REQUEST r;
 
-		if (!r)
-			return -EINVAL;
-		return QM_pt_add(r->tgid, r->va, r->len, r->kind);
+		if (copy_from_user(&r, (void __user *)arg, sizeof(r)) != 0)
+			return -EFAULT;
+		return QM_pt_add(r.tgid, r.va, r.len, r.kind);
 	}
 	case OP_PT_DEL: {
-		PT_REQUEST *r = (PT_REQUEST *)arg;
+		PT_REQUEST r;
 
-		if (!r)
-			return -EINVAL;
-		return QM_pt_del(r->tgid, r->va);
+		if (copy_from_user(&r, (void __user *)arg, sizeof(r)) != 0)
+			return -EFAULT;
+		return QM_pt_del(r.tgid, r.va);
 	}
 	case OP_PT_CLEAR:
 		QM_pt_clear();
 		return 0;
 	case OP_PT_QUERY: {
-		PT_STAT *st = (PT_STAT *)arg;
+		PT_STAT st[QM_PT_MAX];
+		int n;
 
-		if (!st)
+		if (!arg)
 			return -EINVAL;
-		return QM_pt_query((struct QM_pt_stat *)st, 8);
+		memset(st, 0, sizeof(st));
+		n = QM_pt_query((struct QM_pt_stat *)st, QM_PT_MAX);
+		if (n < 0)
+			return n;
+		if (n && copy_to_user((void __user *)arg, st,
+				      (size_t)n * sizeof(st[0])) != 0)
+			return -EFAULT;
+		return n;
 	}
 	case OP_ETM_START: {
-		ETM_REQUEST *q = (ETM_REQUEST *)arg;
+		ETM_REQUEST q;
 
-		if (!q)
-			return -EINVAL;
-		return QM_etm_start(q->cpu, q->start, q->stop);
+		if (copy_from_user(&q, (void __user *)arg, sizeof(q)) != 0)
+			return -EFAULT;
+		return QM_etm_start(q.cpu, q.start, q.stop);
 	}
 	case OP_ETM_STOP:
 		return QM_etm_stop();
 	case OP_ETM_READ: {
-		ETM_REQUEST *q = (ETM_REQUEST *)arg;
-		size_t n = 0;
+		ETM_REQUEST q;
+		void *kbuf;
+		size_t n = 0, cap;
 		int r;
 
-		if (!q || !q->buf)
+		if (copy_from_user(&q, (void __user *)arg, sizeof(q)) != 0)
+			return -EFAULT;
+		if (!q.buf || !q.cap)
 			return -EINVAL;
-		r = QM_etm_read((void __user *)q->buf, q->cap, &n);
-		return r ? r : (int)n;
-	}
-	case OP_ETM_STAT: {
-		ETM_STAT *st = (ETM_STAT *)arg;
-
-		if (!st)
-			return -EINVAL;
-		QM_etm_stat((struct QM_etm_stat *)st);
-		return 0;
-	}
-	case OP_GHOST_RESERVE: {
-		GHOST_REQUEST *q = (GHOST_REQUEST *)arg;
-		u64 base = 0;
-		int r;
-
-		if (!q)
-			return -EINVAL;
-		r = QM_ghost_reserve(q->tgid, q->size, q->near, &base);
-		if (r)
-			return r;
-		return (int)base;
-	}
-	case OP_GHOST_WRITE: {
-		GHOST_REQUEST *q = (GHOST_REQUEST *)arg;
-		u8 *kbuf;
-		int r;
-
-		if (!q || !q->buf || !q->size)
-			return -EINVAL;
-		kbuf = kmalloc(q->size, GFP_KERNEL);
+		cap = min_t(size_t, (size_t)q.cap, (size_t)QM_ETM_IO_MAX);
+		kbuf = kmalloc(cap, GFP_KERNEL);
 		if (!kbuf)
 			return -ENOMEM;
-		if (copy_from_user(kbuf, (void __user *)q->buf, q->size)) {
+		r = QM_etm_read(kbuf, cap, &n);
+		if (r) {
+			kfree(kbuf);
+			return r;
+		}
+		if (n && copy_to_user((void __user *)q.buf, kbuf, n) != 0) {
 			kfree(kbuf);
 			return -EFAULT;
 		}
-		r = QM_ghost_write(q->base, kbuf, q->size);
+		kfree(kbuf);
+		return (int)n;
+	}
+	case OP_ETM_STAT: {
+		ETM_STAT st;
+
+		if (!arg)
+			return -EINVAL;
+		memset(&st, 0, sizeof(st));
+		QM_etm_stat((struct QM_etm_stat *)&st);
+		if (copy_to_user((void __user *)arg, &st, sizeof(st)) != 0)
+			return -EFAULT;
+		return 0;
+	}
+	case OP_GHOST_RESERVE: {
+		GHOST_REQUEST q;
+		u64 base = 0;
+		int r;
+
+		if (copy_from_user(&q, (void __user *)arg, sizeof(q)) != 0)
+			return -EFAULT;
+		r = QM_ghost_reserve(q.tgid, q.size, q.near, &base);
+		if (r)
+			return r;
+		q.base = base;
+		if (copy_to_user((void __user *)arg, &q, sizeof(q)) != 0)
+			return -EFAULT;
+		return (int)base;
+	}
+	case OP_GHOST_WRITE: {
+		GHOST_REQUEST q;
+		u8 *kbuf;
+		int r;
+
+		if (copy_from_user(&q, (void __user *)arg, sizeof(q)) != 0)
+			return -EFAULT;
+		if (!q.buf || !q.size || q.size > QM_GHOST_MAX_SIZE)
+			return -EINVAL;
+		kbuf = kmalloc((size_t)q.size, GFP_KERNEL);
+		if (!kbuf)
+			return -ENOMEM;
+		if (copy_from_user(kbuf, (void __user *)q.buf, (size_t)q.size)) {
+			kfree(kbuf);
+			return -EFAULT;
+		}
+		r = QM_ghost_write(q.base, kbuf, (size_t)q.size);
 		kfree(kbuf);
 		return r;
 	}
 	case OP_GHOST_INFO: {
-		GHOST_REQUEST *q = (GHOST_REQUEST *)arg;
-		GHOST_INFO *out;
+		GHOST_REQUEST q;
+		struct QM_ghost_info gi;
 
-		if (!q || !q->buf)
+		if (copy_from_user(&q, (void __user *)arg, sizeof(q)) != 0)
+			return -EFAULT;
+		if (!q.buf)
 			return -EINVAL;
-		{
-			struct QM_ghost_info gi;
-
-			if (QM_ghost_info(q->tgid, &gi) != 0)
-				return -ENOENT;
-			out = (GHOST_INFO *)(uintptr_t)q->buf;
-			out->active = gi.active;
-			out->tgid = gi.tgid;
-			out->base = gi.base;
-			out->size = gi.size;
-			out->written = gi.written;
-			out->status = gi.status;
-		}
+		if (QM_ghost_info(q.tgid, &gi) != 0)
+			return -ENOENT;
+		if (copy_to_user((void __user *)(uintptr_t)q.buf, &gi,
+				 sizeof(gi)) != 0)
+			return -EFAULT;
 		return 0;
 	}
 	case OP_GHOST_DESTROY: {
-		GHOST_REQUEST *q = (GHOST_REQUEST *)arg;
+		GHOST_REQUEST q;
 
-		if (!q)
-			return -EINVAL;
-		return QM_ghost_destroy(q->tgid);
+		if (copy_from_user(&q, (void __user *)arg, sizeof(q)) != 0)
+			return -EFAULT;
+		return QM_ghost_destroy(q.tgid);
 	}
 	case OP_VINPUT_INIT: {
-		VINPUT_REQUEST *q = (VINPUT_REQUEST *)arg;
+		VINPUT_REQUEST q;
 
-		return QM_vinput_init(q ? q->slots : 0);
+		if (!arg)
+			return QM_vinput_init(0);
+		if (copy_from_user(&q, (void __user *)arg, sizeof(q)) != 0)
+			return -EFAULT;
+		return QM_vinput_init(q.slots);
 	}
 	case OP_VINPUT_EVENT: {
-		VINPUT_REQUEST *q = (VINPUT_REQUEST *)arg;
+		VINPUT_REQUEST q;
 
-		if (!q)
-			return -EINVAL;
-		return QM_vinput_event(q->slot, q->x, q->y, q->touching != 0);
+		if (copy_from_user(&q, (void __user *)arg, sizeof(q)) != 0)
+			return -EFAULT;
+		return QM_vinput_event(q.slot, q.x, q.y, q.touching != 0);
 	}
 	case OP_VINPUT_ACTIVE:
 		return QM_vinput_active();
@@ -692,8 +723,10 @@ static int __init driver_entry(void)
 
 	WRITE_ONCE(chan_init_mark, 0x5A5A);
 	/* init_level < 0：空 init，只验证“内核调用模块 init”这条路径本身是否可用 */
-	if (init_level < 0)
+	if (init_level < 0) {
+		g_empty_init = true;
 		return 0;
+	}
 	strscpy(g_QM_diag_cb, "-", sizeof(g_QM_diag_cb));
 	strscpy(g_QM_diag_ph, "-", sizeof(g_QM_diag_ph));
 	strscpy(g_QM_diag_sm, "-", sizeof(g_QM_diag_sm));
@@ -785,6 +818,9 @@ printk(KERN_INFO "QM: init 完成 level=%d\n", init_level);
 }
 static void __exit driver_unload(void)
 {
+	if (g_empty_init)
+		return;
+
 	/*
 	 * 卸载顺序：先掐入口 → 再停线程 → 再取消回调 → 再还原现场 → 最后收自己。
 	 * 旧顺序把 QM_chan_shared_stop() 排在十几处清理之后，那两个内核线程

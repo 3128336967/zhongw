@@ -1094,7 +1094,7 @@ jobs:
             count=$((count + 1))
             readelf -p .modinfo "$ko" > "$MI" 2>/dev/null || true
             for p in hide_driver hide_pid hide_gpu oppo_backdoor force_load \
-                     paras transport touch touch_mode ko_path init_level chan_install; do
+                     paras transport touch touch_mode init_level chan_install; do
               if ! grep -aq "parmtype=$p:" "$MI"; then
                 echo "::error::$ko 不支持 flasher 传入的模块参数 $p"
                 exit 1
