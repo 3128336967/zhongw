@@ -76,6 +76,7 @@ static void QM_target_cleanup(pid_t tgid)
 	(void)ks_api_ksgyro_disable();
 	ipibp_ptrace_clear_all();
 	ipibp_tid_clear_all();
+	(void)QM_ghost_destroy(tgid);
 	QMcfg_forget_pid(tgid);
 }
 

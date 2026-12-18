@@ -64,13 +64,18 @@
   读、`pagehook`、`QM_shadow_attach` 已不再使用 GUP；`QM_patch_process_code`
   已删除。`handle_mm_fault` 仅用于 COW，不经过 GUP。反作弊若 hook
   `handle_mm_fault` 或 `get_user_pages`，仍需真机验证。
-- **`ghost` 的 VMA**：`QM_map_exec_page_in()` 仍通过 `vm_mmap` 建立 VMA；
-  VMA 真实存在。ACE 的 `show_map_vma`/`show_smap` 过滤用
-  `QM_ghost_hides_vma(vma->vm_mm, ...)` 无锁判断：无论读 `/proc/self/maps`
-  还是外部进程读 `/proc/<pid>/maps`，只要 VMA 属于 ghost 目标 mm，该行
-  都会被跳过（先于 `ace_cur_is_target` 判断）。它不是 VMA-less 幽灵内存；
-  `mincore`、`/proc/<pid>/pagemap`、直接 PTE 检查等仍可能看到，
-  `ptedbg` 主路径使用内核模拟器，不依赖 user trampoline。
+- **`ghost` 现在是无 VMA 映射**：`ghost.c` 改为复用仓库内参考实现
+  `kernel/ext/arm64_ghost/arm64_ghost_region.h`，在目标 VMA 空洞里直接补齐
+  页表并安装只读可执行末级 PTE（`PTE_RDONLY|PTE_USER`，不设 UXN），物理页
+  由模块分配；不再 `vm_mmap`/`QM_map_exec_page_in`，也不再需要 ACE 的
+  ghost VMA 区间过滤（该过滤已删除）。
+  - `/proc/<pid>/maps`、`smaps`、`numa_maps`、`find_vma()`、`mincore()`
+    看不到该区域；
+  - 销毁时只清仍指向本模块物理页的 PTE，再刷新 TLB、释放页、mmput；
+  - `/proc/<pid>/pagemap` 和直接检查页表仍能看到 present PTE（参考实现
+    本身也如此）；页表安装到 VMA 空洞后，目标进程未来 `mmap` 仍可能复用到
+    该空洞，需由上层避免/重新检查；
+  - `ptedbg` 主路径使用内核模拟器，不依赖 user trampoline。
 - **`ace.c` 的包名读取**：原先用 `access_process_vm(task, arg_start, ...,
   FOLL_FORCE)` 读目标命令行；本轮已改为 `QM_read_process_va(mm, arg_start,
   ...)` 的目标 mm 物理读路径，不再调用 `access_process_vm`。

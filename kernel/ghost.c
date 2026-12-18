@@ -3,33 +3,36 @@
 #include <linux/slab.h>
 #include <linux/mm.h>
 #include <linux/sched/mm.h>
+#include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
 #include <linux/version.h>
-#include <linux/smp.h>
 
 #include "ghost.h"
 #include "memory.h"
 #include "resolve.h"
+#include "ext/arm64_ghost/arm64_ghost_region.h"
 
 /*
- * 影子区以"预留虚拟地址 + 逐页映射可写页"的方式实现：
- *   1. 在目标进程里找一段空闲地址（优先请求 near 附近）
- *   2. 用我们的映射函数把每页落到新分配的物理页上
- *   3. 写入内容后，上层可以在原址打跳转（配合 inlinehook 使用）
+ * GHOST —— 无 VMA 的用户执行区（复用参考实现 arm64_ghost_region）
  *
- * 这里不复制参考实现的全部私有结构（它和 ptebp 共用 page 记账），
- * 只保留对外语义：reserve / write / info / destroy。
+ * 与旧版的区别：不再用 vm_mmap 建 VMA，而是：
+ *   1. 在目标进程现有 VMA 之间的空洞里找一段页表项也为空的地址；
+ *   2. 直接补齐页表并安装只读/可执行的末级 PTE，不创建 vm_area_struct；
+ *   3. 物理页由本模块分配并直接 page_address 写入；
+ *   4. 销毁时只清仍指向本模块物理页的 PTE，再刷新 TLB、释放页、mmput。
+ *
+ * 因此该区域不会出现在 /proc/<pid>/maps、/proc/<pid>/smaps、numa_maps，
+ * find_vma()/mincore() 也找不到；但页表项本身仍存在，/proc/<pid>/pagemap
+ * 或直接检查页表仍可能看到，这与参考实现一致。
  */
 
 struct QM_ghost_ent {
-	int   used;
-	int   tgid;
-	u64   base;
-	u64   size;
-	u64   written;
-	struct mm_struct *mm;
-	struct task_struct *task;
+	int used;
+	int tgid;
+	u64 size;
+	u64 written;
+	struct arm64_ghost_region region;
 };
 
 #define QM_GHOST_MAX 4
@@ -50,23 +53,15 @@ static struct QM_ghost_ent *ghost_find(pid_t tgid)
 int QM_ghost_reserve(pid_t tgid, u64 size, u64 near, u64 *base_out)
 {
 	struct QM_ghost_ent *e = NULL;
-	struct task_struct *task = NULL;
-	struct mm_struct *mm;
-	unsigned long base;
+	struct arm64_ghost_region region;
 	int i, r;
 
 	if (!size || size > QM_GHOST_MAX_SIZE)
 		return -EINVAL;
 
-	mm = QM_get_mm_by_tgid(tgid, &task);
-	if (!mm)
-		return -ESRCH;
-
 	mutex_lock(&g_ghost_lock);
 	if (ghost_find(tgid)) {
 		mutex_unlock(&g_ghost_lock);
-		mmput(mm);
-		QM_put_task(task);
 		return -EBUSY;
 	}
 	for (i = 0; i < QM_GHOST_MAX; i++) {
@@ -77,94 +72,70 @@ int QM_ghost_reserve(pid_t tgid, u64 size, u64 near, u64 *base_out)
 	}
 	if (!e) {
 		mutex_unlock(&g_ghost_lock);
-		mmput(mm);
-		QM_put_task(task);
 		return -ENOSPC;
 	}
 
-	base = QM_map_exec_page_in(mm, near ? (unsigned long)near : 0);
-	if (!base) {
+	memset(&region, 0, sizeof(region));
+	r = arm64_ghost_region_reserve(tgid, (size_t)size, near, &region);
+	if (r) {
 		mutex_unlock(&g_ghost_lock);
-		mmput(mm);
-		QM_put_task(task);
-		return -ENOMEM;
+		return r;
 	}
 
 	e->tgid = tgid;
-	e->base = base;
 	e->size = size;
 	e->written = 0;
-	e->mm = mm;
-	e->task = task;
-	smp_store_release(&e->used, 1);
-	r = 0;
+	e->region = region;
+	e->used = 1;
 	mutex_unlock(&g_ghost_lock);
 
 	if (base_out)
-		*base_out = base;
-	pr_info("QM-ghost: tgid=%d 预留 %llu 字节 @0x%lx\n", tgid, size, base);
-	return r;
-}
-
-bool QM_ghost_hides_range(pid_t tgid, unsigned long start, unsigned long end)
-{
-	int i;
-
-	for (i = 0; i < QM_GHOST_MAX; i++) {
-		struct QM_ghost_ent *e = &g_ghost[i];
-		u64 base, size;
-
-		if (!smp_load_acquire(&e->used))
-			continue;
-		if (READ_ONCE(e->tgid) != tgid)
-			continue;
-		base = READ_ONCE(e->base);
-		size = READ_ONCE(e->size);
-		if (start < base + size && end > base)
-			return true;
-	}
-	return false;
-}
-
-bool QM_ghost_hides_vma(struct mm_struct *mm, unsigned long start,
-			unsigned long end)
-{
-	int i;
-
-	for (i = 0; i < QM_GHOST_MAX; i++) {
-		struct QM_ghost_ent *e = &g_ghost[i];
-		u64 base, size;
-
-		if (!smp_load_acquire(&e->used))
-			continue;
-		if (READ_ONCE(e->mm) != mm)
-			continue;
-		base = READ_ONCE(e->base);
-		size = READ_ONCE(e->size);
-		if (start < base + size && end > base)
-			return true;
-	}
-	return false;
+		*base_out = region.user_va;
+	pr_info("QM-ghost: tgid=%d 预留 %llu 字节 @0x%llx (无 VMA, %u 页)\n",
+		tgid, size, region.user_va, region.page_count);
+	return 0;
 }
 
 int QM_ghost_write(u64 base, const void *data, size_t size)
 {
 	int i;
 
-	if (!data || !size || size > QM_GHOST_MAX_SIZE)
+	if (!data || !size)
 		return -EINVAL;
 
 	mutex_lock(&g_ghost_lock);
 	for (i = 0; i < QM_GHOST_MAX; i++) {
 		struct QM_ghost_ent *e = &g_ghost[i];
+		const u8 *src = data;
+		size_t left = size;
+		u64 off;
 
 		if (!e->used)
 			continue;
-		if (base < e->base || size > e->size)
+		if (base < e->region.user_va ||
+		    base + size > e->region.user_va + e->region.mapped_size)
 			continue;
-		if (base - e->base > e->size - size)
-			continue;
-		if (!QM_write_process_va(e->mm, (uintptr_t)base, data, size)) {
+		off = base - e->region.user_va;
+		while (left) {
+			unsigned int idx = (unsigned int)(off >> PAGE_SHIFT);
+			size_t page_off = off & (PAGE_SIZE - 1);
+			size_t chunk = min_t(size_t, left, PAGE_SIZE - page_off);
+			void *mapping;
+
+			if (idx >= e->region.page_count)
+				break;
+			mapping = page_address(e->region.pages[idx]);
+			if (!mapping) {
+				mutex_unlock(&g_ghost_lock);
+				return -EFAULT;
+			}
+			memcpy((u8 *)mapping + page_off, src, chunk);
+			QM_flush_kernel_code(mapping, PAGE_SIZE);
+			src += chunk;
+			off += chunk;
+			left -= chunk;
+		}
+		if (left) {
 			mutex_unlock(&g_ghost_lock);
 			return -EFAULT;
 		}
@@ -190,7 +161,7 @@ int QM_ghost_info(pid_t tgid, struct QM_ghost_info *out)
 	if (e) {
 		out->active = 1;
 		out->tgid = e->tgid;
-		out->base = e->base;
+		out->base = e->region.user_va;
 		out->size = e->size;
 		out->written = e->written;
 		out->status = 0;
@@ -208,11 +179,7 @@ int QM_ghost_destroy(pid_t tgid)
 	mutex_lock(&g_ghost_lock);
 	e = ghost_find(tgid);
 	if (e) {
-		if (e->mm)
-			QM_unmap_in(e->mm, (unsigned long)e->base, e->size);
-		if (e->mm)
-			mmput(e->mm);
-		QM_put_task(e->task);
+		arm64_ghost_region_destroy(&e->region);
 		memset(e, 0, sizeof(*e));
 		r = 0;
 	}
@@ -221,9 +188,9 @@ int QM_ghost_destroy(pid_t tgid)
 }
 
 /*
- * 卸载/目标退出时清掉全部 ghost 区：
- * 每个槽都持有 mmget + get_task_struct + 目标进程里那块 PFN 映射 VMA，
- * 不回收就会一直挂在内存里（而且目标进程已经死了，VMA 也没人撤）。
+ * 卸载/目标退出时清掉全部 ghost 区。
+ * 无 VMA 后目标进程的 exit_mmap 不会负责清理这些 PTE，因此必须在模块
+ * 卸载或目标清理路径里主动清 PTE、刷新 TLB、释放物理页并归还 mm。
  */
 int QM_ghost_exit_all(void)
 {

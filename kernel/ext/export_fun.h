@@ -23,6 +23,12 @@
 #include "arm64_reg.h"
 #include "klog/lsdriver_log.h"
 
+/* 5.8 之前没有 mmap_write_lock()/mmap_write_unlock() 辅助函数 */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0)
+#define mmap_write_lock(mm)   down_write(&(mm)->mmap_sem)
+#define mmap_write_unlock(mm) up_write(&(mm)->mmap_sem)
+#endif
+
 /*
 还有注意所有地方使用函数指针调用内核api，参数类型和返回值类型一定要与内核对齐，比如这里的 unsigned long就不能写为uint64_t, uint64_t定义为unsigned long long,虽然宽度一样，但是不能混合使用
 */
@@ -280,11 +286,11 @@ static inline pte_t *get_kernel_pte(uint64_t vaddr)
 
     // PUD Level (可能遇到 1GB 大页)
     pud_t *pud = pud_offset(p4d, vaddr);
-    if (pud_bad(*pud)) return NULL;
+    if (pud_none(*pud) || pud_bad(*pud)) return NULL;
 
     // PMD Level (可能遇到 2MB 大页)
     pmd_t *pmd = pmd_offset(pud, vaddr);
-    if (pmd_bad(*pmd)) return NULL;
+    if (pmd_none(*pmd) || pmd_bad(*pmd)) return NULL;
 
     // PTE Level (普通的 4KB 页)
     // 较新内核中 __pte_offset_map 不导出，对于 64位 系统直接使用 pte_offset_kernel 即可
@@ -370,6 +376,8 @@ static inline pte_t *get_or_alloc_user_pte(struct mm_struct *mm, uint64_t vaddr)
     if (!mm) return NULL;
 
     pgd_t *pgd = pgd_offset(mm, vaddr);
+
+#ifndef __PAGETABLE_P4D_FOLDED
     if (pgd_none(*pgd))
     {
         p4d_t *new_p4d = p4d_alloc_one(mm, vaddr);
@@ -377,8 +385,11 @@ static inline pte_t *get_or_alloc_user_pte(struct mm_struct *mm, uint64_t vaddr)
         pgd_populate(mm, pgd, new_p4d);
     }
     else if (pgd_bad(*pgd)) return NULL;
+#endif
 
     p4d_t *p4d = p4d_offset(pgd, vaddr);
+
+#ifndef __PAGETABLE_PUD_FOLDED
     if (p4d_none(*p4d))
     {
         pud_t *new_pud = pud_alloc_one(mm, vaddr);
@@ -386,8 +397,11 @@ static inline pte_t *get_or_alloc_user_pte(struct mm_struct *mm, uint64_t vaddr)
         p4d_populate(mm, p4d, new_pud);
     }
     else if (p4d_bad(*p4d)) return NULL;
+#endif
 
     pud_t *pud = pud_offset(p4d, vaddr);
+
+#ifndef __PAGETABLE_PMD_FOLDED
     if (pud_none(*pud))
     {
         pmd_t *new_pmd = pmd_alloc_one(mm, vaddr);
@@ -395,6 +409,7 @@ static inline pte_t *get_or_alloc_user_pte(struct mm_struct *mm, uint64_t vaddr)
         pud_populate(mm, pud, new_pmd);
     }
     else if (pud_bad(*pud)) return NULL;
+#endif
 
     pmd_t *pmd = pmd_offset(pud, vaddr);
     if (pmd_none(*pmd))

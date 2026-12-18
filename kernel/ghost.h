@@ -12,8 +12,6 @@
 
 #include <linux/types.h>
 
-struct mm_struct;
-
 #define QM_GHOST_MAX_SIZE (16UL << 20)
 
 struct QM_ghost_info {
@@ -31,11 +29,6 @@ int  QM_ghost_reserve(pid_t tgid, u64 size, u64 near, u64 *base_out);
 int  QM_ghost_write(u64 base, const void *data, size_t size);
 /* 把影子区里的代码入口记下来，供上层跳转用 */
 int  QM_ghost_info(pid_t tgid, struct QM_ghost_info *out);
-/* ACE maps/smaps 过滤用：无锁判断 [start,end) 是否落在某 tgid 的 ghost 区 */
-bool QM_ghost_hides_range(pid_t tgid, unsigned long start, unsigned long end);
-/* 任意进程读 /proc/<pid>/maps 时按 VMA 所属 mm 隐藏 ghost 区 */
-bool QM_ghost_hides_vma(struct mm_struct *mm, unsigned long start,
-			unsigned long end);
 /* 释放 */
 int  QM_ghost_destroy(pid_t tgid);
 int  QM_ghost_exit_all(void);
