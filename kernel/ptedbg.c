@@ -22,6 +22,7 @@
 #include "ptedbg.h"
 #include "memory.h"
 #include "resolve.h"
+#include "sym.h"
 #ifdef QM_USE_FULL_EMULATOR
 #include "ext/arm64_reg.h"
 #include "ext/arm64_emulate/emulate_inst.h"
