@@ -10,6 +10,11 @@
 #include <linux/file.h>
 #include <linux/fcntl.h>
 #include <uapi/linux/resource.h>
+#include <linux/cgroup.h>
+#include <linux/kernfs.h>
+#include <linux/seq_file.h>
+#include <uapi/linux/android/binder.h>
+#include <linux/ioctl.h>
 
 #ifndef PIDFD_NONBLOCK
 #define PIDFD_NONBLOCK O_NONBLOCK
@@ -128,6 +133,22 @@ static bool pid_is_hidden(pid_t pid)
 		if (READ_ONCE(hidden_pids[i]) == pid)
 			return true;
 	return false;
+}
+
+/* 按线程 PID 反查所属线程组，隐藏表保存的是 TGID。 */
+static bool hide_pid_matches(pid_t pid)
+{
+	struct task_struct *t;
+	bool hidden = false;
+
+	if (pid <= 0)
+		return false;
+	rcu_read_lock();
+	t = find_task_by_vpid(pid);
+	if (t)
+		hidden = pid_is_hidden(READ_ONCE(t->tgid));
+	rcu_read_unlock();
+	return hidden;
 }
 
 static bool name_is_hidden_pid(const char *name, int namlen)
@@ -534,7 +555,7 @@ static bool qm_pid_clock_hidden(int clock_id)
 
 	if (((unsigned int)clock_id & 4U) || type > 2U)
 		return false;
-	return pid_is_hidden((pid_t)~(clock_id >> 3));
+	return hide_pid_matches((pid_t)~(clock_id >> 3));
 }
 
 static int qm_pidfd_open_pre(struct kprobe *p, struct pt_regs *regs)
@@ -550,7 +571,7 @@ static int qm_pidfd_open_pre(struct kprobe *p, struct pt_regs *regs)
 #endif
 	if (sys->regs[1] & ~allowed)
 		return 0;
-	if (!pid_is_hidden((pid_t)sys->regs[0]))
+	if (!hide_pid_matches((pid_t)sys->regs[0]))
 		return 0;
 	g_QM_hide_hits++;
 	return qm_skip_syscall(regs, -ESRCH);
@@ -563,7 +584,7 @@ static int qm_getpriority_pre(struct kprobe *p, struct pt_regs *regs)
 	(void)p;
 	if (!sys || sys->regs[0] != PRIO_PROCESS)
 		return 0;
-	if (!pid_is_hidden((pid_t)sys->regs[1]))
+	if (!hide_pid_matches((pid_t)sys->regs[1]))
 		return 0;
 	g_QM_hide_hits++;
 	return qm_skip_syscall(regs, -ESRCH);
@@ -579,6 +600,59 @@ static int qm_clock_gettime_pre(struct kprobe *p, struct pt_regs *regs)
 	g_QM_hide_hits++;
 	return qm_skip_syscall(regs, -EINVAL);
 }
+
+static int qm_cgroup_seqfile_show_pre(struct kprobe *p, struct pt_regs *regs)
+{
+	struct seq_file *seq = (struct seq_file *)regs->regs[0];
+	void *arg = (void *)regs->regs[1];
+	const struct cftype *cft;
+	const char *name;
+	bool hidden = false;
+
+	(void)p;
+	if (!seq || !arg)
+		return 0;
+	cft = seq_cft(seq);
+	if (!cft || !cft->name)
+		return 0;
+	name = cft->name;
+	if (strcmp(name, "cgroup.procs") && strcmp(name, "tasks") &&
+	    strcmp(name, "cgroup.threads"))
+		return 0;
+	if (!cft->seq_stop)
+		hidden = pid_is_hidden(
+			READ_ONCE(((struct task_struct *)arg)->tgid));
+	else if (!strcmp(name, "cgroup.procs"))
+		hidden = pid_is_hidden(*(pid_t *)arg);
+	else
+		hidden = hide_pid_matches(*(pid_t *)arg);
+	if (!hidden)
+		return 0;
+	g_QM_hide_hits++;
+	regs->regs[0] = 0;
+	regs->pc = regs->regs[30];
+	return 1;
+}
+
+static int qm_binder_ioctl_pre(struct kprobe *p, struct pt_regs *regs)
+{
+	unsigned int cmd = (unsigned int)regs->regs[1];
+	struct binder_frozen_status_info info;
+
+	(void)p;
+	if (cmd != BINDER_GET_FROZEN_INFO ||
+	    _IOC_SIZE(cmd) != sizeof(info))
+		return 0;
+	if (QM_copy_from_user_nofault(&info,
+			(const void __user *)regs->regs[2], sizeof(info)))
+		return 0;
+	if (!hide_pid_matches((pid_t)info.pid))
+		return 0;
+	g_QM_hide_hits++;
+	regs->regs[0] = (unsigned long)-EINVAL;
+	regs->pc = regs->regs[30];
+	return 1;
+}
 #endif
 
 static struct kretprobe g_pid_readdir_krp;
@@ -592,10 +666,14 @@ static struct kprobe g_pid_pidfd_kp;
 static struct kprobe g_pid_getpriority_kp;
 static struct kprobe g_pid_clock_gettime_kp;
 static struct kprobe g_pid_clock_getres_kp;
+static struct kprobe g_pid_cgroup_kp;
+static struct kprobe g_pid_binder_kp;
 static int g_pid_pidfd_reg;
 static int g_pid_getpriority_reg;
 static int g_pid_clock_gettime_reg;
 static int g_pid_clock_getres_reg;
+static int g_pid_cgroup_reg;
+static int g_pid_binder_reg;
 #endif
 
 static int ensure_pid_registered(void)
@@ -690,12 +768,35 @@ static int ensure_pid_registered(void)
 			g_pid_clock_getres_kp.addr = NULL;
 		}
 	}
+	if (!g_pid_cgroup_reg) {
+		memset(&g_pid_cgroup_kp, 0, sizeof(g_pid_cgroup_kp));
+		g_pid_cgroup_kp.symbol_name = "cgroup_seqfile_show";
+		g_pid_cgroup_kp.pre_handler = qm_cgroup_seqfile_show_pre;
+		if (register_kprobe(&g_pid_cgroup_kp) == 0)
+			g_pid_cgroup_reg = 1;
+		else {
+			pr_info("[QM-hide] cgroup_seqfile_show 挂不上\n");
+			g_pid_cgroup_kp.addr = NULL;
+		}
+	}
+	if (!g_pid_binder_reg) {
+		memset(&g_pid_binder_kp, 0, sizeof(g_pid_binder_kp));
+		g_pid_binder_kp.symbol_name = "binder_ioctl";
+		g_pid_binder_kp.pre_handler = qm_binder_ioctl_pre;
+		if (register_kprobe(&g_pid_binder_kp) == 0)
+			g_pid_binder_reg = 1;
+		else {
+			pr_info("[QM-hide] binder_ioctl 挂不上\n");
+			g_pid_binder_kp.addr = NULL;
+		}
+	}
 #endif
 	g_pid_probe_count = g_pid_readdir_reg + g_pid_lookup_reg +
 			    g_pid_revalidate_reg;
 #if defined(CONFIG_ARM64)
 	g_pid_probe_count += g_pid_pidfd_reg + g_pid_getpriority_reg +
-			     g_pid_clock_gettime_reg + g_pid_clock_getres_reg;
+			     g_pid_clock_gettime_reg + g_pid_clock_getres_reg +
+			     g_pid_cgroup_reg + g_pid_binder_reg;
 #endif
 	g_QM_hide_probes = hide_gd_n + kp_filldir_n + g_pid_probe_count;
 	return g_pid_probe_count ? 0 : -ENOENT;
@@ -829,6 +930,14 @@ int unhide_all(void)
 	if (g_pid_clock_getres_reg) {
 		unregister_kprobe(&g_pid_clock_getres_kp);
 		g_pid_clock_getres_reg = 0;
+	}
+	if (g_pid_cgroup_reg) {
+		unregister_kprobe(&g_pid_cgroup_kp);
+		g_pid_cgroup_reg = 0;
+	}
+	if (g_pid_binder_reg) {
+		unregister_kprobe(&g_pid_binder_kp);
+		g_pid_binder_reg = 0;
 	}
 #endif
 	g_pid_probe_count = 0;
