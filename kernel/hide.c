@@ -17,6 +17,9 @@
 #include "process.h"
 #include "compat.h"
 #include "sym.h"
+
+/* kern_path 在 GKI 中被 VFS 内部命名空间保护；hide_file 需要它解析父目录。 */
+MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
 #define MAX_HIDDEN_FILES 16
 #define MAX_HIDDEN_PIDS  64
 static char  hidden_files[MAX_HIDDEN_FILES][NAME_MAX];
