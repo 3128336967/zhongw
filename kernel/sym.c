@@ -8,6 +8,12 @@
 #include <linux/io.h>
 #include <linux/vmalloc.h>
 #include <linux/fs.h>
+#include <linux/err.h>
+#include <linux/namei.h>
+#include <linux/dcache.h>
+#include <linux/cred.h>
+#include <linux/pid.h>
+#include <linux/sched.h>
 #include <linux/miscdevice.h>
 #include <linux/perf_event.h>
 #include <linux/hw_breakpoint.h>
@@ -80,6 +86,9 @@ static copy_from_user_nofault_fn g_copy_from_user_nofault = NULL;
 static copy_to_user_nofault_fn g_copy_to_user_nofault = NULL;
 static unsigned long QM_kprobe_resolve(const char *name)
 {
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+	return QM_kallsyms_lookup_name(name);
+#else
 	struct kprobe kp;
 	unsigned long addr;
 	int ret;
@@ -91,6 +100,7 @@ static unsigned long QM_kprobe_resolve(const char *name)
 	addr = (unsigned long)kp.addr;
 	unregister_kprobe(&kp);
 	return addr;
+#endif
 }
 struct kprobe *QM_kprobe_register_symbol(const char *name,
 					  int (*pre)(struct kprobe *, struct pt_regs *),
@@ -103,7 +113,7 @@ struct kprobe *QM_kprobe_register_symbol(const char *name,
 	kp->symbol_name = name;
 	kp->pre_handler = pre;
 	kp->post_handler = post;
-	if (register_kprobe(kp) < 0) {
+	if (QM_register_kprobe(kp) < 0) {
 		kfree(kp);
 		return NULL;
 	}
@@ -113,7 +123,7 @@ void QM_kprobe_unregister_symbol(struct kprobe *kp)
 {
 	if (!kp)
 		return;
-	unregister_kprobe(kp);
+	QM_unregister_kprobe(kp);
 	kfree(kp);
 }
 typedef unsigned long (*kallsyms_lookup_name_fn)(const char *name);
@@ -123,6 +133,266 @@ unsigned long QM_kallsyms_lookup_name(const char *name)
 	if (!g_kallsyms_lookup_name || !name)
 		return 0;
 	return g_kallsyms_lookup_name(name);
+}
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+/*
+ * 5.4 的 GKI ABI 不导出 register_kprobe/kretprobe、d_path、find_get_pid、
+ * find_task_by_vpid、kimage_vaddr、probe_kernel_read、fortify_panic。
+ * 这里先用 5.4 ABI 里的 kern_path()/dentry_open()/filp_close() 读取
+ * /proc/kallsyms 找到 kallsyms_lookup_name，再用它解析其余符号。
+ * 这样 5.4 模块的导入表只保留 GKI KMI 符号。
+ */
+u64 qm_kimage_vaddr;
+
+void fortify_panic(const char *name)
+{
+	panic("QM: fortify_panic(%s)\n", name);
+}
+
+typedef int (*register_kprobe_fn)(struct kprobe *);
+typedef void (*unregister_kprobe_fn)(struct kprobe *);
+typedef int (*register_kretprobe_fn)(struct kretprobe *);
+typedef void (*unregister_kretprobe_fn)(struct kretprobe *);
+typedef char *(*d_path_fn)(const struct path *, char *, int);
+typedef struct pid *(*find_get_pid_fn)(pid_t);
+typedef struct task_struct *(*find_task_by_vpid_fn)(pid_t);
+typedef long (*probe_kernel_read_fn)(void *, const void *, size_t);
+
+static register_kprobe_fn g_register_kprobe;
+static unregister_kprobe_fn g_unregister_kprobe;
+static register_kretprobe_fn g_register_kretprobe;
+static unregister_kretprobe_fn g_unregister_kretprobe;
+static d_path_fn g_d_path;
+static find_get_pid_fn g_find_get_pid;
+static find_task_by_vpid_fn g_find_task_by_vpid;
+static probe_kernel_read_fn g_probe_kernel_read;
+
+static int QM_parse_kallsyms_line(char *line, const char *name,
+				  unsigned long *out)
+{
+	char *p = line;
+	unsigned long addr = 0;
+
+	while (*p && *p != ' ' && *p != '\t') {
+		int c = *p++;
+
+		if (c >= '0' && c <= '9')
+			addr = (addr << 4) | (c - '0');
+		else if (c >= 'a' && c <= 'f')
+			addr = (addr << 4) | (c - 'a' + 10);
+		else if (c >= 'A' && c <= 'F')
+			addr = (addr << 4) | (c - 'A' + 10);
+		else
+			return 0;
+	}
+	while (*p == ' ' || *p == '\t')
+		p++;
+	if (*p)
+		p++;
+	while (*p == ' ' || *p == '\t')
+		p++;
+	if (!strcmp(p, name)) {
+		*out = addr;
+		return 1;
+	}
+	return 0;
+}
+
+static int QM_bootstrap_kallsyms(void)
+{
+	struct path path;
+	struct file *f;
+	char *buf;
+	loff_t pos = 0;
+	ssize_t n;
+	unsigned long found = 0;
+	size_t carry = 0;
+	int ret;
+	mm_segment_t old_fs;
+
+	if (g_kallsyms_lookup_name)
+		return 0;
+	ret = kern_path("/proc/kallsyms", LOOKUP_FOLLOW, &path);
+	if (ret)
+		return ret;
+	f = dentry_open(&path, O_RDONLY, current_cred());
+	if (IS_ERR(f))
+		return PTR_ERR(f);
+	if (!f->f_op || !f->f_op->read) {
+		filp_close(f, NULL);
+		return -EOPNOTSUPP;
+	}
+	buf = kmalloc(64 * 1024, GFP_KERNEL);
+	if (!buf) {
+		filp_close(f, NULL);
+		return -ENOMEM;
+	}
+	old_fs = get_fs();
+	set_fs(KERNEL_DS);
+	while (1) {
+		char *end, *nl, *p;
+
+		n = f->f_op->read(f, buf + carry,
+				  64 * 1024 - 1 - carry, &pos);
+		if (n <= 0)
+			break;
+		end = buf + carry + n;
+		*end = '\0';
+		nl = end;
+		while (nl > buf && nl[-1] != '\n')
+			nl--;
+		if (nl == buf) {
+			if (carry + n >= 64 * 1024 - 1)
+				break;
+			carry += n;
+			continue;
+		}
+		p = buf;
+		while (p < nl) {
+			char *e = memchr(p, '\n', nl - p);
+
+			if (!e)
+				break;
+			*e = '\0';
+			if (QM_parse_kallsyms_line(p,
+					"kallsyms_lookup_name", &found))
+				break;
+			p = e + 1;
+		}
+		if (found)
+			break;
+		carry = end - nl;
+		if (carry >= 64 * 1024 - 1)
+			break;
+		memmove(buf, nl, carry);
+	}
+	set_fs(old_fs);
+	kfree(buf);
+	filp_close(f, NULL);
+	if (!found)
+		return -ENOENT;
+	g_kallsyms_lookup_name = (kallsyms_lookup_name_fn)found;
+	return 0;
+}
+
+static void QM_runtime_init_54(void)
+{
+	unsigned long a;
+
+	g_register_kprobe = (register_kprobe_fn)
+		QM_kallsyms_lookup_name("register_kprobe");
+	g_unregister_kprobe = (unregister_kprobe_fn)
+		QM_kallsyms_lookup_name("unregister_kprobe");
+	g_register_kretprobe = (register_kretprobe_fn)
+		QM_kallsyms_lookup_name("register_kretprobe");
+	g_unregister_kretprobe = (unregister_kretprobe_fn)
+		QM_kallsyms_lookup_name("unregister_kretprobe");
+	g_d_path = (d_path_fn)QM_kallsyms_lookup_name("d_path");
+	g_find_get_pid = (find_get_pid_fn)
+		QM_kallsyms_lookup_name("find_get_pid");
+	g_find_task_by_vpid = (find_task_by_vpid_fn)
+		QM_kallsyms_lookup_name("find_task_by_vpid");
+	g_probe_kernel_read = (probe_kernel_read_fn)
+		QM_kallsyms_lookup_name("probe_kernel_read");
+	a = QM_kallsyms_lookup_name("kimage_vaddr");
+	if (a)
+		qm_kimage_vaddr = *(u64 *)a;
+	if (!g_register_kprobe || !g_register_kretprobe)
+		pr_warn("QM: 5.4 kprobe runtime symbols unresolved\n");
+}
+#endif
+
+int QM_register_kprobe(struct kprobe *p)
+{
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+	if (!g_register_kprobe)
+		g_register_kprobe = (register_kprobe_fn)
+			QM_kallsyms_lookup_name("register_kprobe");
+	if (!g_register_kprobe)
+		return -ENOENT;
+	return g_register_kprobe(p);
+#else
+	return register_kprobe(p);
+#endif
+}
+
+void QM_unregister_kprobe(struct kprobe *p)
+{
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+	if (g_unregister_kprobe)
+		g_unregister_kprobe(p);
+#else
+	unregister_kprobe(p);
+#endif
+}
+
+int QM_register_kretprobe(struct kretprobe *p)
+{
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+	if (!g_register_kretprobe)
+		g_register_kretprobe = (register_kretprobe_fn)
+			QM_kallsyms_lookup_name("register_kretprobe");
+	if (!g_register_kretprobe)
+		return -ENOENT;
+	return g_register_kretprobe(p);
+#else
+	return register_kretprobe(p);
+#endif
+}
+
+void QM_unregister_kretprobe(struct kretprobe *p)
+{
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+	if (g_unregister_kretprobe)
+		g_unregister_kretprobe(p);
+#else
+	unregister_kretprobe(p);
+#endif
+}
+
+char *QM_d_path(const struct path *path, char *buf, int buflen)
+{
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+	if (!g_d_path)
+		return ERR_PTR(-ENOENT);
+	return g_d_path(path, buf, buflen);
+#else
+	return d_path(path, buf, buflen);
+#endif
+}
+
+struct pid *QM_find_get_pid(pid_t nr)
+{
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+	if (!g_find_get_pid)
+		return NULL;
+	return g_find_get_pid(nr);
+#else
+	return find_get_pid(nr);
+#endif
+}
+
+struct task_struct *QM_find_task_by_vpid(pid_t nr)
+{
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+	if (!g_find_task_by_vpid)
+		return NULL;
+	return g_find_task_by_vpid(nr);
+#else
+	return find_task_by_vpid(nr);
+#endif
+}
+
+long QM_probe_kernel_read(void *dst, const void *src, size_t size)
+{
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0)
+	if (!g_probe_kernel_read)
+		return -ENOENT;
+	return g_probe_kernel_read(dst, src, size);
+#else
+	return copy_from_kernel_nofault(dst, src, size);
+#endif
 }
 static inline bool QM_pte_valid_cont(pte_t pte)
 {
@@ -326,6 +596,11 @@ long QM_copy_to_user_nofault(void __user *dst, const void *src, size_t size)
 }
 int QM_sym_init(void)
 {
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+	if (QM_bootstrap_kallsyms())
+		pr_warn("QM: /proc/kallsyms bootstrap failed, 5.4 symbols unavailable\n");
+	QM_runtime_init_54();
+#endif
 	g_contpte_ptep_get = (contpte_ptep_get_fn)QM_kprobe_resolve("contpte_ptep_get");
 	g_arch_clear_user = (arch_clear_user_fn)QM_kprobe_resolve("__arch_clear_user");
 	g_set_memory_rw = (set_memory_fn)QM_kprobe_resolve("set_memory_rw");

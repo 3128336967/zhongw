@@ -25,6 +25,7 @@
 
 #include "ks_abi.h"
 #include "udp.h"
+#include "sym.h"
 
 #define UDP_CAP_RING 256U
 
@@ -178,7 +179,7 @@ static int udp_register_hook_locked(void)
     memset(&g_udp_kp, 0, sizeof(g_udp_kp));
     g_udp_kp.symbol_name = "udp_queue_rcv_one_skb";
     g_udp_kp.pre_handler = udp_rcv_one_pre;
-    ret = register_kprobe(&g_udp_kp);
+    ret = QM_register_kprobe(&g_udp_kp);
     if (ret) {
         pr_warn("register udp_queue_rcv_one_skb failed: %d\n", ret);
         return ret;
@@ -192,7 +193,7 @@ static void udp_unregister_hook_locked(void)
 {
     if (!g_udp_hooked)
         return;
-    unregister_kprobe(&g_udp_kp);
+    QM_unregister_kprobe(&g_udp_kp);
     g_udp_hooked = false;
 }
 

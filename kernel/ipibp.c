@@ -622,7 +622,7 @@ static struct task_struct *ipibp_get_task(u32 tid)
 	struct pid *pid;
 	struct task_struct *task;
 
-	pid = find_get_pid((pid_t)tid);
+	pid = QM_find_get_pid((pid_t)tid);
 	if (!pid)
 		return NULL;
 	task = get_pid_task(pid, PIDTYPE_PID);
@@ -961,12 +961,12 @@ int ipibp_init(void)
 	memset(&g_dbg_kp, 0, sizeof(g_dbg_kp));
 	g_dbg_kp.symbol_name = "do_debug_exception";
 	g_dbg_kp.pre_handler = ipibp_dbg_pre;
-	if (register_kprobe(&g_dbg_kp) != 0) {
+	if (QM_register_kprobe(&g_dbg_kp) != 0) {
 		pr_warn(PFX "do_debug_exception 挂不上, 命中将无法记录\n");
 		g_dbg_kp.addr = NULL;
 	}
 	if (ptrace_hide) {
-		int r = register_kretprobe(&g_pt_krp);
+		int r = QM_register_kretprobe(&g_pt_krp);
 
 		if (r)
 			pr_warn(PFX "ptrace hwbp hide kretprobe failed: %d\n", r);
@@ -989,13 +989,13 @@ void ipibp_exit(void)
 	g_ipibp_inited = false;
 	WRITE_ONCE(g_reg, false);
 	if (g_pt_hook) {
-		unregister_kretprobe(&g_pt_krp);
+		QM_unregister_kretprobe(&g_pt_krp);
 		g_pt_hook = false;
 	}
 	ipibp_ptrace_clear_all();
 	ipibp_tid_clear_all();
 	if (g_dbg_kp.addr) {
-		unregister_kprobe(&g_dbg_kp);
+		QM_unregister_kprobe(&g_dbg_kp);
 		g_dbg_kp.addr = NULL;
 	}
 	for (i = 0; i < IPIBP_MAX_POINTS; i++) {

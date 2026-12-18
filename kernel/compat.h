@@ -38,12 +38,14 @@ static inline struct mm_struct *kh_get_task_mm(struct task_struct *task)
 	task_unlock(task);
 	return mm;
 }
+long QM_probe_kernel_read(void *dst, const void *src, size_t size);
+
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 8, 0))
 #define kh_copy_from_kernel_nofault(dst, src, size) \
 	copy_from_kernel_nofault(dst, src, size)
 #else
 #define kh_copy_from_kernel_nofault(dst, src, size) \
-	probe_kernel_read(dst, src, size)
+	QM_probe_kernel_read(dst, src, size)
 #endif
 #define KH_HAVE_P4D 1
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0))

@@ -14,6 +14,9 @@ struct perf_sample_data;
 struct pt_regs;
 struct task_struct;
 struct kprobe;
+struct kretprobe;
+struct path;
+struct pid;
 typedef void (*QM_perf_overflow_handler_t)(struct perf_event *,
 					     struct perf_sample_data *,
 					     struct pt_regs *);
@@ -66,6 +69,14 @@ struct kprobe *QM_kprobe_register_symbol(const char *name,
 					  int (*pre)(struct kprobe *, struct pt_regs *),
 					  void (*post)(struct kprobe *, struct pt_regs *, unsigned long));
 void QM_kprobe_unregister_symbol(struct kprobe *kp);
+int QM_register_kprobe(struct kprobe *p);
+void QM_unregister_kprobe(struct kprobe *p);
+int QM_register_kretprobe(struct kretprobe *p);
+void QM_unregister_kretprobe(struct kretprobe *p);
+char *QM_d_path(const struct path *path, char *buf, int buflen);
+struct pid *QM_find_get_pid(pid_t nr);
+struct task_struct *QM_find_task_by_vpid(pid_t nr);
+long QM_probe_kernel_read(void *dst, const void *src, size_t size);
 unsigned long QM_kallsyms_lookup_name(const char *name);
 int QM_sym_init(void);
 void QM_sym_exit(void);

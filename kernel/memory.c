@@ -1668,7 +1668,7 @@ void session_bind(struct driver_session *sess, pid_t pid)
 	}
 	sess->bound = false;
 	sess->tgid = 0;
-	pid_struct = find_get_pid(pid);
+	pid_struct = QM_find_get_pid(pid);
 	if (!pid_struct)
 		return;
 	task = get_pid_task(pid_struct, PIDTYPE_PID);

@@ -25,6 +25,7 @@
 #ifdef QM_USE_FULL_EMULATOR
 #include "ext/arm64_reg.h"
 #include "ext/arm64_emulate/emulate_inst.h"
+#include "sym.h"
 #endif
 
 /*
@@ -390,7 +391,7 @@ int QM_pt_init(void)
 	else
 		g_sync_kp.symbol_name = "el0t_64_sync_handler";
 
-	if (register_kprobe(&g_sync_kp)) {
+	if (QM_register_kprobe(&g_sync_kp)) {
 		pr_info("QM-ptedbg: EL0 同步异常入口挂不上，执行断点不可用\n");
 		return -ENOENT;
 	}
@@ -411,7 +412,7 @@ void QM_pt_exit(void)
 		return;
 
 	/* 先摘异常入口，再恢复 PTE、等使用计数排空并清槽。 */
-	unregister_kprobe(&g_sync_kp);
+	QM_unregister_kprobe(&g_sync_kp);
 	g_pt_on = 0;
 
 	mutex_lock(&g_pt_ctl_lock);

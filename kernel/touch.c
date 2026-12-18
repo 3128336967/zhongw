@@ -22,6 +22,7 @@
 
 #include "ks_abi.h"
 #include "touch.h"
+#include "sym.h"
 
 #define TOUCH_MAX_SLOTS 10
 #define TOUCH_MAX_EVENTS 256
@@ -420,7 +421,7 @@ static void touch_unregister_read_hook_now(void)
         return;
     }
 
-    unregister_kprobe(&g_touch_read_kprobe);
+    QM_unregister_kprobe(&g_touch_read_kprobe);
     g_touch_read_hook_registered = false;
     mutex_unlock(&g_touch_hook_lock);
 }
@@ -504,7 +505,7 @@ static int touch_try_patch_file(struct file *file)
         return 0;
     }
 
-    path = d_path(&file->f_path, path_buf, sizeof(path_buf));
+    path = QM_d_path(&file->f_path, path_buf, sizeof(path_buf));
     if (IS_ERR(path) || strncmp(path, "/dev/input/event", 16) != 0) {
         touch_note_reject(TOUCH_REJECT_PATH, IS_ERR(path) ? NULL : path);
         return 0;
@@ -623,7 +624,7 @@ static int touch_start_read_hook(void)
     g_touch_read_kprobe.symbol_name = "__arm64_sys_read";
     g_touch_read_kprobe.pre_handler = touch_read_pre_handler;
 
-    ret = register_kprobe(&g_touch_read_kprobe);
+    ret = QM_register_kprobe(&g_touch_read_kprobe);
     if (ret < 0)
         return ret;
 

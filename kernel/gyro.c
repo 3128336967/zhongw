@@ -27,6 +27,7 @@
 
 #include "ks_abi.h"
 #include "gyro.h"
+#include "sym.h"
 
 #ifndef __aarch64__
 #error "KS gyro uprobe requires ARM64"
@@ -309,14 +310,14 @@ static int ks_gyro_resolve_symbols(void)
 	memset(&g_gyro_kp_klookup, 0, sizeof(g_gyro_kp_klookup));
 	g_gyro_kp_klookup.symbol_name = s_sym_kln;
 
-	ret = register_kprobe(&g_gyro_kp_klookup);
+	ret = QM_register_kprobe(&g_gyro_kp_klookup);
 	if (ret) {
 		pr_err("kprobe kallsyms_lookup_name failed: %d\n", ret);
 		return ret;
 	}
 	p_kallsyms_lookup_name =
 		(ks_gyro_kallsyms_t)g_gyro_kp_klookup.addr;
-	unregister_kprobe(&g_gyro_kp_klookup);
+	QM_unregister_kprobe(&g_gyro_kp_klookup);
 
 	if (!p_kallsyms_lookup_name)
 		return -ENOENT;

@@ -514,7 +514,7 @@ static int ph_install_hooks(void)
 {
 	int ret;
 	ph_el0_sync_kp.pre_handler = ph_el0_sync_pre;
-	ret = register_kprobe(&ph_el0_sync_kp);
+	ret = QM_register_kprobe(&ph_el0_sync_kp);
 	if (ret) {
 		ret = QM_el0t_register("pagehook", ph_el0_sync_core);
 		if (ret < 0) {
@@ -525,13 +525,13 @@ static int ph_install_hooks(void)
 		ph_kp_el0_reg = 1;
 	}
 	ph_mprotect_kp.pre_handler = ph_mprotect_pre;
-	ret = register_kprobe(&ph_mprotect_kp);
+	ret = QM_register_kprobe(&ph_mprotect_kp);
 	if (ret == 0)
 		ph_kp_mprot_reg = 1;
 	else
 		pr_warn("[pagehook] do_mprotect_pkey probe failed: %d\n", ret);
 	ph_mm_release_kp.pre_handler = ph_mm_release_pre;
-	ret = register_kprobe(&ph_mm_release_kp);
+	ret = QM_register_kprobe(&ph_mm_release_kp);
 	if (ret == 0)
 		ph_kp_mmrel_reg = 1;
 	else
@@ -541,15 +541,15 @@ static int ph_install_hooks(void)
 static void ph_remove_hooks(void)
 {
 	if (ph_kp_mmrel_reg) {
-		unregister_kprobe(&ph_mm_release_kp);
+		QM_unregister_kprobe(&ph_mm_release_kp);
 		ph_kp_mmrel_reg = 0;
 	}
 	if (ph_kp_mprot_reg) {
-		unregister_kprobe(&ph_mprotect_kp);
+		QM_unregister_kprobe(&ph_mprotect_kp);
 		ph_kp_mprot_reg = 0;
 	}
 	if (ph_kp_el0_reg) {
-		unregister_kprobe(&ph_el0_sync_kp);
+		QM_unregister_kprobe(&ph_el0_sync_kp);
 		ph_kp_el0_reg = 0;
 	}
 	if (ph_el0_via_shared) {

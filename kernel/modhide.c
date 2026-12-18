@@ -132,7 +132,7 @@ static void modhide_rmmod_watch(void)
 		memset(&g_rmmod_kp, 0, sizeof(g_rmmod_kp));
 		g_rmmod_kp.symbol_name = g_rmmod_syms[i].name;
 		g_rmmod_kp.pre_handler = g_rmmod_syms[i].pre;
-		if (register_kprobe(&g_rmmod_kp) == 0) {
+		if (QM_register_kprobe(&g_rmmod_kp) == 0) {
 			g_rmmod_kp_on = true;
 			pr_info("[QM-modhide] rmmod 兜底已挂: %s\n",
 				g_rmmod_syms[i].name);
@@ -145,7 +145,7 @@ static void modhide_rmmod_watch(void)
 static void modhide_rmmod_unwatch(void)
 {
 	if (g_rmmod_kp_on) {
-		unregister_kprobe(&g_rmmod_kp);
+		QM_unregister_kprobe(&g_rmmod_kp);
 		g_rmmod_kp_on = false;
 	}
 }

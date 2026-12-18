@@ -704,7 +704,7 @@ static int kprobe_install(void)
 		g_krp.handler = krp_ret;
 		g_krp.maxactive = 32;
 		g_krp.data_size = sizeof(u64);
-		r = register_kretprobe(&g_krp);
+		r = QM_register_kretprobe(&g_krp);
 		if (r == 0) {
 			g_engine = "kretprobe";
 			strscpy(g_chan_engine, syms[i], sizeof(g_chan_engine));
@@ -761,9 +761,9 @@ int QM_hook_install(void)
 		for (i = 0; i < ARRAY_SIZE(probe_syms); i++) {
 			memset(&kp, 0, sizeof(kp));
 			kp.symbol_name = probe_syms[i];
-			if (register_kprobe(&kp) == 0) {
+			if (QM_register_kprobe(&kp) == 0) {
 				target = (unsigned long)kp.addr;
-				unregister_kprobe(&kp);
+				QM_unregister_kprobe(&kp);
 				hook_log(PFX "kprobe 取到 %s=%lx\n", probe_syms[i], target);
 				break;
 			}
@@ -842,7 +842,7 @@ void QM_hook_remove(void)
 	table_remove();
 	inline_remove();
 	if (g_krp.kp.addr) {
-		unregister_kretprobe(&g_krp);
+		QM_unregister_kretprobe(&g_krp);
 		g_krp.kp.addr = NULL;
 	}
 	WRITE_ONCE(g_on, false);

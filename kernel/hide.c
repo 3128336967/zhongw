@@ -127,7 +127,7 @@ static int ensure_registered(void)
 		memset(kp, 0, sizeof(*kp));
 		kp->symbol_name = cands[i];
 		kp->pre_handler = filldir64_pre_handler;
-		if (register_kprobe(kp) == 0)
+		if (QM_register_kprobe(kp) == 0)
 		{
 			pr_info("[QM-hide] kprobe 挂在 %s addr=%px\n",
 				cands[i], kp->addr);
@@ -188,7 +188,7 @@ static bool hide_pid_matches(pid_t pid)
 	if (pid <= 0)
 		return false;
 	rcu_read_lock();
-	t = find_task_by_vpid(pid);
+	t = QM_find_task_by_vpid(pid);
 	if (t)
 		hidden = pid_is_hidden(READ_ONCE(t->tgid));
 	rcu_read_unlock();
@@ -306,7 +306,7 @@ static int hide_lookup_install(void)
 	memset(&kp_proc_lookup, 0, sizeof(kp_proc_lookup));
 	kp_proc_lookup.symbol_name = "proc_lookup";
 	kp_proc_lookup.pre_handler = proc_lookup_pre_handler;
-	ret = register_kprobe(&kp_proc_lookup);
+	ret = QM_register_kprobe(&kp_proc_lookup);
 	if (ret == 0) {
 		kp_proc_lookup_reg = 1;
 		pr_info("[QM-hide] kprobe 挂在 proc_lookup addr=%px\n",
@@ -487,7 +487,7 @@ static int hide_gd_install(void)
 		krp->handler = hide_gd_ret;
 		krp->data_size = sizeof(struct hide_gd_args);
 		krp->maxactive = 32;
-		ret = register_kretprobe(krp);
+		ret = QM_register_kretprobe(krp);
 		if (ret == 0) {
 			pr_info("[QM-hide] kretprobe 挂在 %s\n",
 				hide_gd_probes[i].name);
@@ -988,7 +988,7 @@ static int ensure_pid_registered(void)
 		g_pid_readdir_krp.data_size =
 			sizeof(struct hide_task_dir_context);
 		g_pid_readdir_krp.maxactive = 32;
-		if (register_kretprobe(&g_pid_readdir_krp) == 0)
+		if (QM_register_kretprobe(&g_pid_readdir_krp) == 0)
 			g_pid_readdir_reg = 1;
 		else {
 			pr_info("[QM-hide] proc_pid_readdir 挂不上\n");
@@ -999,7 +999,7 @@ static int ensure_pid_registered(void)
 		memset(&g_pid_lookup_kp, 0, sizeof(g_pid_lookup_kp));
 		g_pid_lookup_kp.symbol_name = "proc_pid_lookup";
 		g_pid_lookup_kp.pre_handler = qm_pid_lookup_pre;
-		if (register_kprobe(&g_pid_lookup_kp) == 0)
+		if (QM_register_kprobe(&g_pid_lookup_kp) == 0)
 			g_pid_lookup_reg = 1;
 		else {
 			pr_info("[QM-hide] proc_pid_lookup 挂不上\n");
@@ -1010,7 +1010,7 @@ static int ensure_pid_registered(void)
 		memset(&g_pid_revalidate_kp, 0, sizeof(g_pid_revalidate_kp));
 		g_pid_revalidate_kp.symbol_name = "pid_revalidate";
 		g_pid_revalidate_kp.pre_handler = qm_pid_revalidate_pre;
-		if (register_kprobe(&g_pid_revalidate_kp) == 0)
+		if (QM_register_kprobe(&g_pid_revalidate_kp) == 0)
 			g_pid_revalidate_reg = 1;
 		else {
 			pr_info("[QM-hide] pid_revalidate 挂不上\n");
@@ -1022,7 +1022,7 @@ static int ensure_pid_registered(void)
 		memset(&g_pid_pidfd_kp, 0, sizeof(g_pid_pidfd_kp));
 		g_pid_pidfd_kp.symbol_name = "__arm64_sys_pidfd_open";
 		g_pid_pidfd_kp.pre_handler = qm_pidfd_open_pre;
-		if (register_kprobe(&g_pid_pidfd_kp) == 0)
+		if (QM_register_kprobe(&g_pid_pidfd_kp) == 0)
 			g_pid_pidfd_reg = 1;
 		else {
 			pr_info("[QM-hide] __arm64_sys_pidfd_open 挂不上\n");
@@ -1034,7 +1034,7 @@ static int ensure_pid_registered(void)
 		       sizeof(g_pid_getpriority_kp));
 		g_pid_getpriority_kp.symbol_name = "__arm64_sys_getpriority";
 		g_pid_getpriority_kp.pre_handler = qm_getpriority_pre;
-		if (register_kprobe(&g_pid_getpriority_kp) == 0)
+		if (QM_register_kprobe(&g_pid_getpriority_kp) == 0)
 			g_pid_getpriority_reg = 1;
 		else {
 			pr_info("[QM-hide] __arm64_sys_getpriority 挂不上\n");
@@ -1047,7 +1047,7 @@ static int ensure_pid_registered(void)
 		g_pid_clock_gettime_kp.symbol_name =
 			"__arm64_sys_clock_gettime";
 		g_pid_clock_gettime_kp.pre_handler = qm_clock_gettime_pre;
-		if (register_kprobe(&g_pid_clock_gettime_kp) == 0)
+		if (QM_register_kprobe(&g_pid_clock_gettime_kp) == 0)
 			g_pid_clock_gettime_reg = 1;
 		else {
 			pr_info("[QM-hide] __arm64_sys_clock_gettime 挂不上\n");
@@ -1060,7 +1060,7 @@ static int ensure_pid_registered(void)
 		g_pid_clock_getres_kp.symbol_name =
 			"__arm64_sys_clock_getres";
 		g_pid_clock_getres_kp.pre_handler = qm_clock_gettime_pre;
-		if (register_kprobe(&g_pid_clock_getres_kp) == 0)
+		if (QM_register_kprobe(&g_pid_clock_getres_kp) == 0)
 			g_pid_clock_getres_reg = 1;
 		else {
 			pr_info("[QM-hide] __arm64_sys_clock_getres 挂不上\n");
@@ -1073,7 +1073,7 @@ static int ensure_pid_registered(void)
 		g_pid_posix_timer_kp.symbol_name = "posix_cpu_timer_create";
 		g_pid_posix_timer_kp.pre_handler =
 			qm_posix_cpu_timer_create_pre;
-		if (register_kprobe(&g_pid_posix_timer_kp) == 0)
+		if (QM_register_kprobe(&g_pid_posix_timer_kp) == 0)
 			g_pid_posix_timer_reg = 1;
 		else {
 			pr_info("[QM-hide] posix_cpu_timer_create 挂不上\n");
@@ -1084,7 +1084,7 @@ static int ensure_pid_registered(void)
 		memset(&g_pid_cgroup_kp, 0, sizeof(g_pid_cgroup_kp));
 		g_pid_cgroup_kp.symbol_name = "cgroup_seqfile_show";
 		g_pid_cgroup_kp.pre_handler = qm_cgroup_seqfile_show_pre;
-		if (register_kprobe(&g_pid_cgroup_kp) == 0)
+		if (QM_register_kprobe(&g_pid_cgroup_kp) == 0)
 			g_pid_cgroup_reg = 1;
 		else {
 			pr_info("[QM-hide] cgroup_seqfile_show 挂不上\n");
@@ -1095,7 +1095,7 @@ static int ensure_pid_registered(void)
 		memset(&g_pid_binder_kp, 0, sizeof(g_pid_binder_kp));
 		g_pid_binder_kp.symbol_name = "binder_ioctl";
 		g_pid_binder_kp.pre_handler = qm_binder_ioctl_pre;
-		if (register_kprobe(&g_pid_binder_kp) == 0)
+		if (QM_register_kprobe(&g_pid_binder_kp) == 0)
 			g_pid_binder_reg = 1;
 		else {
 			pr_info("[QM-hide] binder_ioctl 挂不上\n");
@@ -1106,7 +1106,7 @@ static int ensure_pid_registered(void)
 		memset(&g_pid_fcntl_kp, 0, sizeof(g_pid_fcntl_kp));
 		g_pid_fcntl_kp.symbol_name = "security_file_fcntl";
 		g_pid_fcntl_kp.pre_handler = qm_file_fcntl_pre;
-		if (register_kprobe(&g_pid_fcntl_kp) == 0)
+		if (QM_register_kprobe(&g_pid_fcntl_kp) == 0)
 			g_pid_fcntl_reg = 1;
 		else {
 			pr_info("[QM-hide] security_file_fcntl 挂不上\n");
@@ -1118,7 +1118,7 @@ static int ensure_pid_registered(void)
 		       sizeof(g_pid_fcntl_sys_kp));
 		g_pid_fcntl_sys_kp.symbol_name = "__arm64_sys_fcntl";
 		g_pid_fcntl_sys_kp.pre_handler = qm_fcntl_sys_pre;
-		if (register_kprobe(&g_pid_fcntl_sys_kp) == 0)
+		if (QM_register_kprobe(&g_pid_fcntl_sys_kp) == 0)
 			g_pid_fcntl_sys_reg = 1;
 		else {
 			pr_info("[QM-hide] __arm64_sys_fcntl 挂不上\n");
@@ -1243,7 +1243,7 @@ int QM_hide_reap(void)
 
 	while (i < hidden_pid_count) {
 		pid_t p = hidden_pids[i];
-		struct pid *pid = find_get_pid(p);
+		struct pid *pid = QM_find_get_pid(p);
 		bool alive = false;
 
 		if (pid) {
@@ -1275,66 +1275,66 @@ int unhide_all(void)
 	int i;
 
 	if (g_pid_readdir_reg) {
-		unregister_kretprobe(&g_pid_readdir_krp);
+		QM_unregister_kretprobe(&g_pid_readdir_krp);
 		g_pid_readdir_krp.kp.addr = NULL;
 		g_pid_readdir_reg = 0;
 	}
 	if (g_pid_lookup_reg) {
-		unregister_kprobe(&g_pid_lookup_kp);
+		QM_unregister_kprobe(&g_pid_lookup_kp);
 		g_pid_lookup_reg = 0;
 	}
 	if (g_pid_revalidate_reg) {
-		unregister_kprobe(&g_pid_revalidate_kp);
+		QM_unregister_kprobe(&g_pid_revalidate_kp);
 		g_pid_revalidate_reg = 0;
 	}
 #if defined(CONFIG_ARM64)
 	if (g_pid_pidfd_reg) {
-		unregister_kprobe(&g_pid_pidfd_kp);
+		QM_unregister_kprobe(&g_pid_pidfd_kp);
 		g_pid_pidfd_reg = 0;
 	}
 	if (g_pid_getpriority_reg) {
-		unregister_kprobe(&g_pid_getpriority_kp);
+		QM_unregister_kprobe(&g_pid_getpriority_kp);
 		g_pid_getpriority_reg = 0;
 	}
 	if (g_pid_clock_gettime_reg) {
-		unregister_kprobe(&g_pid_clock_gettime_kp);
+		QM_unregister_kprobe(&g_pid_clock_gettime_kp);
 		g_pid_clock_gettime_reg = 0;
 	}
 	if (g_pid_clock_getres_reg) {
-		unregister_kprobe(&g_pid_clock_getres_kp);
+		QM_unregister_kprobe(&g_pid_clock_getres_kp);
 		g_pid_clock_getres_reg = 0;
 	}
 	if (g_pid_posix_timer_reg) {
-		unregister_kprobe(&g_pid_posix_timer_kp);
+		QM_unregister_kprobe(&g_pid_posix_timer_kp);
 		g_pid_posix_timer_reg = 0;
 	}
 	if (g_pid_cgroup_reg) {
-		unregister_kprobe(&g_pid_cgroup_kp);
+		QM_unregister_kprobe(&g_pid_cgroup_kp);
 		g_pid_cgroup_reg = 0;
 	}
 	if (g_pid_binder_reg) {
-		unregister_kprobe(&g_pid_binder_kp);
+		QM_unregister_kprobe(&g_pid_binder_kp);
 		g_pid_binder_reg = 0;
 	}
 	if (g_pid_fcntl_reg) {
-		unregister_kprobe(&g_pid_fcntl_kp);
+		QM_unregister_kprobe(&g_pid_fcntl_kp);
 		g_pid_fcntl_reg = 0;
 	}
 	if (g_pid_fcntl_sys_reg) {
-		unregister_kprobe(&g_pid_fcntl_sys_kp);
+		QM_unregister_kprobe(&g_pid_fcntl_sys_kp);
 		g_pid_fcntl_sys_reg = 0;
 	}
 #endif
 	g_pid_probe_count = 0;
 	while (hide_gd_n > 0) {
 		struct kretprobe *krp = &hide_gd_krp[--hide_gd_n];
-		unregister_kretprobe(krp);
+		QM_unregister_kretprobe(krp);
 		krp->kp.addr = NULL;
 	}
 	while (kp_filldir_n > 0)
-		unregister_kprobe(&kp_filldir[--kp_filldir_n]);
+		QM_unregister_kprobe(&kp_filldir[--kp_filldir_n]);
 	if (kp_proc_lookup_reg) {
-		unregister_kprobe(&kp_proc_lookup);
+		QM_unregister_kprobe(&kp_proc_lookup);
 		kp_proc_lookup_reg = 0;
 	}
 	g_QM_hide_probes = 0;

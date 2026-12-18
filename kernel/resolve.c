@@ -15,7 +15,9 @@
 unsigned long QM_resolve_sym(const char *name)
 {
 	unsigned long a;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
 	struct kprobe kp;
+#endif
 
 	if (!name || !name[0])
 		return 0;
@@ -25,6 +27,7 @@ unsigned long QM_resolve_sym(const char *name)
 	if (a)
 		return a;
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
 	/* 2) 一次性 kprobe：能拿到未被 kallsyms 暴露的内部符号 */
 	memset(&kp, 0, sizeof(kp));
 	kp.symbol_name = name;
@@ -34,6 +37,7 @@ unsigned long QM_resolve_sym(const char *name)
 		if (a)
 			return a;
 	}
+#endif
 	return 0;
 }
 
@@ -92,7 +96,7 @@ struct mm_struct *QM_get_mm_by_tgid(pid_t tgid, struct task_struct **task_out)
 	struct mm_struct *mm;
 
 	rcu_read_lock();
-	t = find_task_by_vpid(tgid);
+	t = QM_find_task_by_vpid(tgid);
 	if (t)
 		get_task_struct(t);
 	rcu_read_unlock();

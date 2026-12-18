@@ -601,7 +601,7 @@ int clonebp_set_pid(uint32_t pid_arg, const void __user *ureq)
 		return -EFAULT;
 	}
 	mutex_lock(&g_tlbp_mutex);
-	p = find_get_pid(pid_arg);
+	p = QM_find_get_pid(pid_arg);
 	if (!p) {
 		ret = -ESRCH;
 		goto out_free;

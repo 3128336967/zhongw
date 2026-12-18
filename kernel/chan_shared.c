@@ -315,7 +315,7 @@ static int chan_conn_fn(void *unused)
 		}
 		rcu_read_unlock();
 		for (i = 0; i < n; i++) {
-			struct pid *pid = find_get_pid(cand[i]);
+			struct pid *pid = QM_find_get_pid(cand[i]);
 
 			if (!pid)
 				continue;

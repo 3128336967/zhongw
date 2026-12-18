@@ -112,7 +112,7 @@ static noinline int ace_maps_pre(struct kprobe *kp, struct pt_regs *regs)
 	buf = kmalloc(PATH_MAX, GFP_ATOMIC);
 	if (!buf)
 		return 0;
-	p = d_path(&vma->vm_file->f_path, buf, PATH_MAX);
+	p = QM_d_path(&vma->vm_file->f_path, buf, PATH_MAX);
 	deny = !IS_ERR(p) && ace_deny_name(p);
 	kfree(buf);
 	if (!deny)
@@ -340,7 +340,7 @@ static noinline int ace_smaps_pre(struct kprobe *kp, struct pt_regs *regs)
 	buf = kmalloc(PATH_MAX, GFP_ATOMIC);
 	if (!buf)
 		return 0;
-	p = d_path(&vma->vm_file->f_path, buf, PATH_MAX);
+	p = QM_d_path(&vma->vm_file->f_path, buf, PATH_MAX);
 	deny = !IS_ERR(p) && ace_deny_name(p);
 	kfree(buf);
 	if (!deny)
@@ -446,7 +446,7 @@ static noinline int ace_prop_pre(struct kprobe *kp, struct pt_regs *regs)
 	buf = kmalloc(PATH_MAX, GFP_ATOMIC);
 	if (!buf)
 		return 0;
-	p = d_path(&file->f_path, buf, PATH_MAX);
+	p = QM_d_path(&file->f_path, buf, PATH_MAX);
 	hit = !IS_ERR(p) && strstr(p, "/dev/__properties__/") != NULL;
 	kfree(buf);
 	if (!hit)
@@ -645,7 +645,7 @@ int ace_get_pkgname(uint32_t pid, char *buf, size_t len)
 		return -EINVAL;
 	max = min(len, (size_t)ACE_PKGNAME_MAX);
 	rcu_read_lock();
-	task = find_task_by_vpid((pid_t)pid);
+	task = QM_find_task_by_vpid((pid_t)pid);
 	if (task)
 		get_task_struct(task);
 	rcu_read_unlock();
@@ -737,46 +737,46 @@ int ace_ctrl_query(void __user *uarg)
 int ace_init(void)
 {
 	int r;
-	r = register_kprobe(&ace_maps_kp);
+	r = QM_register_kprobe(&ace_maps_kp);
 	if (r)
 		pr_warn(ACE_PFX "show_map_vma probe failed: %d\n", r);
-	r = register_kprobe(&ace_mods_kp);
+	r = QM_register_kprobe(&ace_mods_kp);
 	if (r)
 		pr_warn(ACE_PFX "m_show probe failed: %d\n", r);
-	r = register_kretprobe(&ace_ksym_krp);
+	r = QM_register_kretprobe(&ace_ksym_krp);
 	if (r)
 		pr_warn(ACE_PFX "kallsyms_expand_symbol probe failed: %d\n", r);
-	r = register_kprobe(&ace_comm_kp);
+	r = QM_register_kprobe(&ace_comm_kp);
 	if (r)
 		pr_warn(ACE_PFX "proc_task_name probe failed: %d\n", r);
-	r = register_kprobe(&ace_connect_kp);
+	r = QM_register_kprobe(&ace_connect_kp);
 	if (r)
 		pr_warn(ACE_PFX "__sys_connect probe failed: %d\n", r);
-	r = register_kprobe(&ace_open_kp);
+	r = QM_register_kprobe(&ace_open_kp);
 	if (r)
 		pr_warn(ACE_PFX "do_sys_openat2 probe failed: %d\n", r);
-	r = register_kprobe(&ace_faccess_kp);
+	r = QM_register_kprobe(&ace_faccess_kp);
 	if (r)
 		pr_warn(ACE_PFX "do_faccessat probe failed: %d\n", r);
-	r = register_kprobe(&ace_statx_kp);
+	r = QM_register_kprobe(&ace_statx_kp);
 	if (r)
 		pr_warn(ACE_PFX "vfs_statx probe failed: %d\n", r);
-	r = register_kprobe(&ace_status_kp);
+	r = QM_register_kprobe(&ace_status_kp);
 	if (r)
 		pr_warn(ACE_PFX "proc_pid_status probe failed: %d\n", r);
-	r = register_kretprobe(&ace_status_krp);
+	r = QM_register_kretprobe(&ace_status_krp);
 	if (r)
 		pr_warn(ACE_PFX "proc_pid_status retprobe failed: %d\n", r);
-	r = register_kprobe(&ace_smaps_kp);
+	r = QM_register_kprobe(&ace_smaps_kp);
 	if (r)
 		pr_warn(ACE_PFX "show_smap probe failed: %d\n", r);
-	r = register_kretprobe(&ace_pagemap_krp);
+	r = QM_register_kretprobe(&ace_pagemap_krp);
 	if (r)
 		pr_warn(ACE_PFX "pagemap_read probe failed: %d\n", r);
-	r = register_kprobe(&ace_fd_kp);
+	r = QM_register_kprobe(&ace_fd_kp);
 	if (r)
 		pr_warn(ACE_PFX "do_sys_openat2(fd) probe failed: %d\n", r);
-	r = register_kprobe(&ace_prop_kp);
+	r = QM_register_kprobe(&ace_prop_kp);
 	if (r)
 		pr_warn(ACE_PFX "mmap_region probe failed: %d\n", r);
 	ACE_LOG("ready\n");
@@ -785,20 +785,20 @@ int ace_init(void)
 void ace_exit(void)
 {
 	ace_inte_takeover(1);
-	if (ace_prop_kp.addr)         unregister_kprobe(&ace_prop_kp);
-	if (ace_fd_kp.addr)           unregister_kprobe(&ace_fd_kp);
-	if (ace_smaps_kp.addr)        unregister_kprobe(&ace_smaps_kp);
-	if (ace_pagemap_krp.kp.addr)  unregister_kretprobe(&ace_pagemap_krp);
-	if (ace_status_krp.kp.addr)   unregister_kretprobe(&ace_status_krp);
-	if (ace_connect_kp.addr)      unregister_kprobe(&ace_connect_kp);
-	if (ace_comm_kp.addr)         unregister_kprobe(&ace_comm_kp);
-	if (ace_statx_kp.addr)        unregister_kprobe(&ace_statx_kp);
-	if (ace_faccess_kp.addr)      unregister_kprobe(&ace_faccess_kp);
-	if (ace_open_kp.addr)         unregister_kprobe(&ace_open_kp);
-	if (ace_status_kp.addr)       unregister_kprobe(&ace_status_kp);
-	if (ace_ksym_krp.kp.addr)     unregister_kretprobe(&ace_ksym_krp);
-	if (ace_mods_kp.addr)         unregister_kprobe(&ace_mods_kp);
-	if (ace_maps_kp.addr)         unregister_kprobe(&ace_maps_kp);
+	if (ace_prop_kp.addr)         QM_unregister_kprobe(&ace_prop_kp);
+	if (ace_fd_kp.addr)           QM_unregister_kprobe(&ace_fd_kp);
+	if (ace_smaps_kp.addr)        QM_unregister_kprobe(&ace_smaps_kp);
+	if (ace_pagemap_krp.kp.addr)  QM_unregister_kretprobe(&ace_pagemap_krp);
+	if (ace_status_krp.kp.addr)   QM_unregister_kretprobe(&ace_status_krp);
+	if (ace_connect_kp.addr)      QM_unregister_kprobe(&ace_connect_kp);
+	if (ace_comm_kp.addr)         QM_unregister_kprobe(&ace_comm_kp);
+	if (ace_statx_kp.addr)        QM_unregister_kprobe(&ace_statx_kp);
+	if (ace_faccess_kp.addr)      QM_unregister_kprobe(&ace_faccess_kp);
+	if (ace_open_kp.addr)         QM_unregister_kprobe(&ace_open_kp);
+	if (ace_status_kp.addr)       QM_unregister_kprobe(&ace_status_kp);
+	if (ace_ksym_krp.kp.addr)     QM_unregister_kretprobe(&ace_ksym_krp);
+	if (ace_mods_kp.addr)         QM_unregister_kprobe(&ace_mods_kp);
+	if (ace_maps_kp.addr)         QM_unregister_kprobe(&ace_maps_kp);
 	WRITE_ONCE(g_ace_tgid, 0);
 	ACE_LOG("gone\n");
 }

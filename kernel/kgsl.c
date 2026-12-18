@@ -6,6 +6,7 @@
 #include <linux/ioctl.h>
 #include <asm/ptrace.h>
 #include "kgsl.h"
+#include "sym.h"
 #define MAX_HIDDEN_PIDS 64
 static pid_t hidden_pids[MAX_HIDDEN_PIDS];
 static int hidden_count = 0;
@@ -77,7 +78,7 @@ int kgsl_hook_install(void)
 	int ret;
 	if (krp_kgsl.kp.addr)
 		return 0;
-	ret = register_kretprobe(&krp_kgsl);
+	ret = QM_register_kretprobe(&krp_kgsl);
 	if (ret < 0)
 	{
 		return ret;
@@ -88,7 +89,7 @@ EXPORT_SYMBOL(kgsl_hook_install);
 void kgsl_hook_remove(void)
 {
 	if (krp_kgsl.kp.addr)
-		unregister_kretprobe(&krp_kgsl);
+		QM_unregister_kretprobe(&krp_kgsl);
 	hidden_count = 0;
 }
 EXPORT_SYMBOL(kgsl_hook_remove);

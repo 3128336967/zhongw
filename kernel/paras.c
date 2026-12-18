@@ -15,6 +15,7 @@
 #include "comm.h"
 #include "compat.h"
 #include "resolve.h"
+#include "sym.h"
 extern bool g_QM_unloading;
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 8, 0))
@@ -277,7 +278,7 @@ static int paras_reg_any(int idx, struct kretprobe *krp,
 		krp->handler = h;
 		krp->data_size = 2 * sizeof(u64);
 		krp->maxactive = 32;
-		r = register_kretprobe(krp);
+		r = QM_register_kretprobe(krp);
 		if (r == 0) {
 			paras_reg[idx] = 1;
 			pr_info("[QM-paras] %s ok (符号 %s)\n", what, syms[i]);
@@ -331,6 +332,6 @@ int paras_init(const char *host)
 }
 void paras_exit(void)
 {
-	if (paras_reg[4]) { unregister_kretprobe(&paras_uring_krp); paras_uring_krp.kp.addr = NULL; paras_reg[4] = 0; }
+	if (paras_reg[4]) { QM_unregister_kretprobe(&paras_uring_krp); paras_uring_krp.kp.addr = NULL; paras_reg[4] = 0; }
 	strscpy(g_paras_host, "off", sizeof(g_paras_host));
 }

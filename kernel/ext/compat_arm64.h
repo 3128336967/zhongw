@@ -13,6 +13,18 @@
 
 #include <linux/version.h>
 #include <linux/types.h>
+
+/*
+ * 5.4 的 GKI ABI 不导出 kimage_vaddr，而 arm64 的 __pa()/virt_to_phys()
+ * 内联会直接引用它。5.4 构建时把内联里的名字映射到模块自己的变量，
+ * 由 /proc/kallsyms 引导后从内核 kimage_vaddr 取值；这样模块不再导入
+ * kimage_vaddr，也不依赖 OEM 是否保留该非 KMI 导出。
+ */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+#define kimage_vaddr qm_kimage_vaddr
+extern u64 qm_kimage_vaddr;
+#endif
+
 #include <linux/uaccess.h>
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 0, 0)
