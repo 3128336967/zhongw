@@ -8,6 +8,8 @@
 #include "sym.h"
 #include "compat.h"
 #include "emo_vm.h"
+#include "inlinehook.h"
+#include "memory.h"
 static void *emo_img_mem;
 static u64 emo_base[64];
 static u64 emo_ext[128];
@@ -102,14 +104,10 @@ int emo_vm_init(void)
 {
 	unsigned i;
 	u64 size = 0, n;
-	void *(*mod_alloc)(unsigned long);
 	for (i = 0; i < emo_sec_cnt; i++)
 		size = max_t(u64, size, (u64)emo_secs[i].off + emo_secs[i].size);
 	size = (size + PAGE_SIZE - 1) & PAGE_MASK;
-	mod_alloc = (void *(*)(unsigned long))QM_kallsyms_lookup_name("module_alloc");
-	if (!mod_alloc)
-		return -ENOENT;
-	emo_img_mem = mod_alloc((unsigned long)size);
+	emo_img_mem = QM_exec_alloc((unsigned long)size);
 	if (!emo_img_mem)
 		return -ENOMEM;
 	memset(emo_img_mem, 0, size);
@@ -121,6 +119,7 @@ int emo_vm_init(void)
 	for (i = 0; i < emo_ext_cnt && i < ARRAY_SIZE(emo_ext); i++)
 		emo_ext[i] = QM_kallsyms_lookup_name(emo_ext_syms[i]);
 	emo_relocate();
+	QM_flush_kernel_code(emo_img_mem, (size_t)size);
 	emo_batch_fn = (void *)emo_vm_sym("emulate_insn_batch");
 	pr_info("[emo_vm] span=%lluB img=%uB secs=%u relocs=%u ext=%u batch=%px\n",
 		size, emo_img_len, emo_sec_cnt, emo_rel_cnt, emo_ext_cnt,
@@ -131,7 +130,7 @@ void emo_vm_exit(void)
 {
 	emo_batch_fn = NULL;
 	if (emo_img_mem) {
-		vfree(emo_img_mem);
+		QM_exec_free(emo_img_mem);
 		emo_img_mem = NULL;
 	}
 }

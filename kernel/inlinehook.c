@@ -34,6 +34,10 @@ static qm_exec_alloc_fn_t g_qm_exec_alloc;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 20, 0)
 static void (*g_qm_exec_free)(void *addr);
 #endif
+typedef int (*qm_set_memory_x_fn_t)(unsigned long addr, int numpages);
+static qm_set_memory_x_fn_t g_qm_set_memory_x;
+
+static void qm_exec_free(void *addr);
 
 static void *qm_exec_alloc(unsigned long size)
 {
@@ -53,7 +57,25 @@ static void *qm_exec_alloc(unsigned long size)
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)
 	return fn(EXECMEM_MODULE_TEXT, size);
 #else
-	return fn(size);
+	{
+		void *p = fn(size);
+
+		if (!p)
+			return NULL;
+		if (!g_qm_set_memory_x)
+			g_qm_set_memory_x = (qm_set_memory_x_fn_t)
+				QM_resolve_sym("set_memory_x");
+		if (!g_qm_set_memory_x) {
+			qm_exec_free(p);
+			return NULL;
+		}
+		if (g_qm_set_memory_x((unsigned long)p,
+				      (int)(PAGE_ALIGN(size) / PAGE_SIZE))) {
+			qm_exec_free(p);
+			return NULL;
+		}
+		return p;
+	}
 #endif
 }
 
@@ -227,4 +249,16 @@ void QM_ih_remove_all(void)
 		kfree(h);
 		h = n;
 	}
+}
+
+void *QM_exec_alloc(unsigned long size)
+{
+	if (!size)
+		return NULL;
+	return qm_exec_alloc(size);
+}
+
+void QM_exec_free(void *addr)
+{
+	qm_exec_free(addr);
 }

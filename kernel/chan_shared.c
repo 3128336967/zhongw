@@ -227,6 +227,7 @@ static int chan_conn_fn(void *unused)
 		pid_t cand[8];
 		int i, n;
 		struct task_struct *t;
+		struct mm_struct *mm;
 
 		if (READ_ONCE(g_disconnect)) {
 			WRITE_ONCE(g_disconnect, 0);
@@ -241,12 +242,18 @@ static int chan_conn_fn(void *unused)
 			 * 这样新客户端能立刻接上（旧代码最长要等 500ms 且可能永远接不上）。
 			 */
 			t = g_proc;   /* get_task_struct 保住引用，可安全读字段 */
-			if (!pid_alive(t) || (READ_ONCE(t->flags) & PF_EXITING) ||
-			    !get_task_mm(t)) {
+			if (!pid_alive(t) || (READ_ONCE(t->flags) & PF_EXITING)) {
 				pr_info("QM-chan: 客户端退出，断开\n");
 				chan_detach();
 				continue;
 			}
+			mm = get_task_mm(t);
+			if (!mm) {
+				pr_info("QM-chan: 客户端 mm 已退出，断开\n");
+				chan_detach();
+				continue;
+			}
+			mmput(mm);
 			msleep(500);
 			continue;
 		}

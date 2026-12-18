@@ -29,6 +29,7 @@ struct ipibp_point {
 static struct ipibp_point g_pts[IPIBP_MAX_POINTS];
 static struct kprobe g_dbg_kp;
 static bool g_reg;
+static bool g_ipibp_inited;
 
 struct ipibp_wr {
 	u32 idx;
@@ -417,6 +418,7 @@ int ipibp_init(void)
 		g_dbg_kp.addr = NULL;
 	}
 	WRITE_ONCE(g_reg, true);
+	g_ipibp_inited = true;
 	pr_info(PFX "IPI 断点就绪, cpu=%d\n", num_online_cpus());
 	return 0;
 }
@@ -425,6 +427,9 @@ void ipibp_exit(void)
 {
 	int i;
 
+	if (!g_ipibp_inited)
+		return;
+	g_ipibp_inited = false;
 	WRITE_ONCE(g_reg, false);
 	if (g_dbg_kp.addr) {
 		unregister_kprobe(&g_dbg_kp);

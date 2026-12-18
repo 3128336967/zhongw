@@ -711,6 +711,7 @@ int ace_init(void)
 }
 void ace_exit(void)
 {
+	ace_inte_takeover(1);
 	if (ace_prop_kp.addr)         unregister_kprobe(&ace_prop_kp);
 	if (ace_fd_kp.addr)           unregister_kprobe(&ace_fd_kp);
 	if (ace_smaps_kp.addr)        unregister_kprobe(&ace_smaps_kp);

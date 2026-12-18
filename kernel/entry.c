@@ -756,7 +756,7 @@ static int __init driver_entry(void)
 	 * 通道尽早建立：一旦失败就直接返回，此时还没有挂任何 kprobe/调试寄存器，
 	 * 不会留下"加载失败但残留 hook"的状态（那种状态卸载时会崩/重启）。
 	 */
-	if (init_level >= 1) {
+	if (init_level >= 1 && transport == 1) {
 		ret = QM_hook_install();
 		QM_hook_stage("hook-returned");
 		if (ret) {
@@ -795,6 +795,8 @@ static int __init driver_entry(void)
 	if (init_level >= 3) {
 		(void)QM_etm_init();
 		ks_api_init();
+		if (ace_init() != 0)
+			pr_warn("[QM] ace init failed\n");
 		/*
 		 * 只有在“确实存在用户态入口”时才隐藏自己。
 		 * 否则模块被摘出 modules 链表后：rmmod 按名字找不到（ENODEV）、

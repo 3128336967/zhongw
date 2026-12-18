@@ -11,12 +11,14 @@
 #include <linux/string.h>
 #include <linux/slab.h>
 #include <linux/mutex.h>
+#include <linux/smp.h>
 #include <linux/version.h>
 #include <generated/uapi/linux/version.h>
 #include "compat.h"
 #include "comm.h"
 #include "memory.h"
 #include "sym.h"
+#include "resolve.h"
 #include "qm_hmac.h"
 #include "hookch.h"
 #include "rthook.h"
@@ -334,39 +336,110 @@ static int inline_patch(unsigned long addr, const void *buf, size_t len)
 	return r;
 }
 
+/*
+ * aarch64_insn_patch_text() 内部会 stop_machine 并做 I-cache 同步，
+ * 比“物理页写入 + 本核刷缓存”安全得多。GKI 上它通常不导出，运行时解析；
+ * 解析不到才退回旧的 inline_patch（并广播刷一次 I-cache）。
+ */
+typedef int (*qm_patch_text_fn)(void *addr, u32 *insns, int num);
+static qm_patch_text_fn g_qm_patch_text;
+
+static void inline_flush_ipi(void *info)
+{
+	unsigned long addr = (unsigned long)info;
+
+	QM_flush_kernel_code((void *)addr, 64);
+}
+
+static int inline_patch_code(unsigned long addr, const void *buf, size_t len)
+{
+	int r;
+
+	if (!addr || (addr & 3) || !len || (len & 3))
+		return -EINVAL;
+	if (!g_qm_patch_text)
+		g_qm_patch_text = (qm_patch_text_fn)
+			QM_resolve_sym("aarch64_insn_patch_text");
+	if (g_qm_patch_text)
+		return g_qm_patch_text((void *)addr, (u32 *)buf,
+				       (int)(len / 4));
+	r = inline_patch(addr, buf, len);
+	if (r == 0)
+		on_each_cpu(inline_flush_ipi, (void *)addr, 1);
+	return r;
+}
+
+/*
+ * 这四个入口指令会被原样复制到 QM_hook_tramp 重放。
+ * 任何 PC 相对、分支、BTI/PAC 指令在换地址后语义都会变；宁可回退到
+ * kretprobe，也不能带着错误的跳板去执行。
+ */
+static bool inline_insn_needs_reloc(u32 insn)
+{
+	if ((insn & 0x7c000000u) == 0x14000000u)   /* B / BL */
+		return true;
+	if ((insn & 0xff000010u) == 0x54000000u)   /* B.cond */
+		return true;
+	if ((insn & 0x7e000000u) == 0x34000000u)   /* CBZ / CBNZ */
+		return true;
+	if ((insn & 0x7e000000u) == 0x36000000u)   /* TBZ / TBNZ */
+		return true;
+	if ((insn & 0x9f000000u) == 0x10000000u)   /* ADR */
+		return true;
+	if ((insn & 0x9f000000u) == 0x90000000u)   /* ADRP */
+		return true;
+	if ((insn & 0x3b000000u) == 0x18000000u)   /* LDR/PRFM literal */
+		return true;
+	if ((insn & 0xfe000000u) == 0xd6000000u)   /* BR/BLR/RET/BRAA... */
+		return true;
+	if ((insn & 0xfffff000u) == 0xd5032000u)   /* HINT/BTI/PAC */
+		return true;
+	return false;
+}
+
 static int inline_install(unsigned long target)
 {
 	u8 stub[16];
-	u8 tramp[32];
 	unsigned long shim = (unsigned long)QM_hook_shim;
 	unsigned long back = target + 16;
 	int i, ret;
 
 	if (!target)
 		return -EINVAL;
+	for (i = 0; i < 4; i++) {
+		u32 insn;
+
+		memcpy(&insn, (const void *)(target + i * 4), sizeof(insn));
+		if (inline_insn_needs_reloc(insn)) {
+			hook_log(PFX "目标前导指令 0x%x 需要重定位, 拒绝内联\n",
+				 insn);
+			return -EOPNOTSUPP;
+		}
+	}
 	memcpy(g_saved, (const void *)target, sizeof(g_saved));
 
-	memset(tramp, 0, sizeof(tramp));
-	memcpy(tramp, g_saved, sizeof(g_saved));
-	memcpy(&tramp[16], &back, sizeof(back));
-
-	ret = QM_patch_kernel_text((unsigned long)QM_hook_tramp, tramp, 16);
+	ret = inline_patch_code((unsigned long)QM_hook_tramp, g_saved, 16);
 	if (ret)
 		return ret;
-	ret = QM_patch_kernel_text((unsigned long)QM_hook_tramp + 16, &back,
-				     sizeof(back));
+	/*
+	 * QM_hook_tramp 的汇编已经自带了
+	 *   ldr x16, QM_hook_tramp_back; br x16; .quad 0
+	 * 这里只能写 QM_hook_tramp_back 的数据槽，不能覆盖 +16 的 ldr/br。
+	 */
+	ret = QM_patch_kernel_text((unsigned long)QM_hook_tramp_back, &back,
+				   sizeof(back));
 	if (ret)
 		return ret;
 
 	memset(stub, 0, sizeof(stub));
 	{
 		u32 insn[2];
-		insn[0] = 0x58000000u | (0x10u << 5) | 0x2;
-		insn[1] = 0xd61f0000u | ((u32)16 << 5);
+		insn[0] = 0x58000050u;	/* ldr x16, #8 */
+		insn[1] = 0xd61f0200u;	/* br  x16 */
 		memcpy(stub, insn, 8);
 		memcpy(stub + 8, &shim, 8);
 	}
-	ret = inline_patch(target, stub, sizeof(stub));
+	ret = inline_patch_code(target, stub, sizeof(stub));
 	if (ret)
 		return ret;
 	{
@@ -375,7 +448,7 @@ static int inline_install(unsigned long target)
 		memcpy(back_bytes, (const void *)target, sizeof(back_bytes));
 		if (memcmp(back_bytes, stub, sizeof(stub))) {
 			hook_log(PFX "内联回读校验失败, 撤销补丁\n");
-			inline_patch(target, g_saved, sizeof(g_saved));
+			inline_patch_code(target, g_saved, sizeof(g_saved));
 			return -EIO;
 		}
 	}
@@ -391,7 +464,7 @@ static void inline_remove(void)
 {
 	if (!g_inline || !g_target)
 		return;
-	inline_patch(g_target, g_saved, sizeof(g_saved));
+	inline_patch_code(g_target, g_saved, sizeof(g_saved));
 	g_inline = false;
 }
 
@@ -541,19 +614,26 @@ int QM_hook_install(void)
 		return 0;
 	}
 
-	target = QM_kallsyms_lookup_name("__arm64_sys_ioctl.cfi_jt");
+	/*
+	 * 优先挂不带 pt_regs 包装层跳板的真实函数入口：.cfi_jt 是一个
+	 * 条件跳转/分支桩，把它的前 4 条指令搬进跳板会破坏 PC 相对语义。
+	 * 6.x 的 KCFI 内核本来也没有 .cfi_jt，放最后只为老 CFI 内核兜底。
+	 */
+	target = QM_kallsyms_lookup_name("__arm64_sys_ioctl");
 	if (!target)
-		target = QM_kallsyms_lookup_name("__arm64_sys_ioctl");
+		target = QM_kallsyms_lookup_name("sys_ioctl");
+	if (!target)
+		target = QM_kallsyms_lookup_name("__arm64_sys_ioctl.cfi_jt");
 	if (!target)
 		target = QM_kallsyms_lookup_name("sys_ioctl");
 
 	if (!target) {
 		/* GKI 上 kallsyms_lookup_name 常常不可用：用一次性 kprobe 取地址 */
 		static const char *const probe_syms[] = {
-			"__arm64_sys_ioctl.cfi_jt",
 			"__arm64_sys_ioctl",
-			"__se_sys_ioctl",
 			"sys_ioctl",
+			"__se_sys_ioctl",
+			"__arm64_sys_ioctl.cfi_jt",
 		};
 		struct kprobe kp;
 		int i;

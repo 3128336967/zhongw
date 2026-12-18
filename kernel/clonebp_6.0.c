@@ -509,7 +509,8 @@ static void cb6_apply_reg_req(struct cb6_slot *slot,
 	if (!cfg->reg_mask)
 		return;
 	for (i = 0; i < CLONEBP_REG_MAX; i++) {
-		int r = cfg->reg_base + i;
+		u32 r = cfg->reg_base + (u32)i;
+
 		if (!(cfg->reg_mask & (1u << i)) || r > 30)
 			continue;
 		slot->reg_mask |= 1u << r;
@@ -528,7 +529,8 @@ static void cb6_apply_freg_req(struct cb6_slot *slot,
 	if (!cfg->freg_mask)
 		return;
 	for (i = 0; i < CLONEBP_FREG_MAX; i++) {
-		int r = cfg->freg_base + i;
+		u32 r = cfg->freg_base + (u32)i;
+
 		if (!(cfg->freg_mask & (1u << i)) || r > 31)
 			continue;
 		slot->freg_mask |= 1u << r;

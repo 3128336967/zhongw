@@ -22,6 +22,9 @@ struct QM_ih_hook {
 	struct QM_ih_hook *next;
 };
 
+void *QM_exec_alloc(unsigned long size);
+void QM_exec_free(void *addr);
+
 /* 安装：命中时调用 replace(regs)，未命中继续走原函数 */
 struct QM_ih_hook *QM_ih_install(unsigned long target, unsigned long replace);
 void QM_ih_remove(struct QM_ih_hook *hook);

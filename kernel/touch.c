@@ -14,6 +14,7 @@
 #include <linux/namei.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/version.h>
@@ -114,7 +115,11 @@ static bool g_touch_slots_initialized;
 static struct input_dev *g_touch_input_dev;
 static struct touch_device_caps g_touch_device_caps;
 static ssize_t (*g_touch_orig_read)(struct file *, char __user *, size_t, loff_t *);
+static const struct file_operations *g_touch_orig_fops;
 static struct file_operations g_touch_proxy_fops;
+static struct file *g_touch_proxy_file;
+static DEFINE_SPINLOCK(g_touch_install_lock);
+static DEFINE_MUTEX(g_touch_hook_lock);
 static struct work_struct g_touch_stop_read_work;
 static bool g_touch_stop_work_initialized;
 static bool g_touch_read_hook_registered;
@@ -393,10 +398,13 @@ static ssize_t touch_read_proxy(struct file *file, char __user *buf,
 
     touch_append_event(&g_touch_final_events, time_template, EV_SYN, SYN_REPORT, 0);
     copy_size = (size_t)g_touch_final_events.count * sizeof(struct input_event);
-    mutex_unlock(&g_touch_lock);
-
-    if (copy_to_user(buf, g_touch_final_events.events, copy_size))
+    if (copy_size > count)
+        copy_size = count - (count % sizeof(struct input_event));
+    if (copy_size && copy_to_user(buf, g_touch_final_events.events, copy_size)) {
+        mutex_unlock(&g_touch_lock);
         return -EFAULT;
+    }
+    mutex_unlock(&g_touch_lock);
 
     return (ssize_t)copy_size;
 }
@@ -405,11 +413,16 @@ static struct kprobe g_touch_read_kprobe;
 
 static void touch_unregister_read_hook_now(void)
 {
+    mutex_lock(&g_touch_hook_lock);
     if (!g_touch_read_hook_registered)
+    {
+        mutex_unlock(&g_touch_hook_lock);
         return;
+    }
 
     unregister_kprobe(&g_touch_read_kprobe);
     g_touch_read_hook_registered = false;
+    mutex_unlock(&g_touch_hook_lock);
 }
 
 static void touch_stop_read_workfn(struct work_struct *work)
@@ -525,19 +538,27 @@ static int touch_try_patch_file(struct file *file)
         return 0;
     }
 
-    if (g_touch_proxy_installed) {
-        g_touch_status.last_reject_reason = TOUCH_REJECT_INSTALLED;
-        touch_stop_read_hook();
-        return 0;
-    }
+    {
+        unsigned long flags;
 
-    memcpy(&g_touch_proxy_fops, file->f_op, sizeof(g_touch_proxy_fops));
-    g_touch_orig_read = file->f_op->read;
-    g_touch_proxy_fops.read = touch_read_proxy;
-    file->f_op = &g_touch_proxy_fops;
-    g_touch_input_dev = idev;
-    touch_cache_device_caps(idev);
-    g_touch_proxy_installed = true;
+        spin_lock_irqsave(&g_touch_install_lock, flags);
+        if (g_touch_proxy_installed) {
+            spin_unlock_irqrestore(&g_touch_install_lock, flags);
+            g_touch_status.last_reject_reason = TOUCH_REJECT_INSTALLED;
+            touch_stop_read_hook();
+            return 0;
+        }
+        memcpy(&g_touch_proxy_fops, file->f_op, sizeof(g_touch_proxy_fops));
+        g_touch_orig_fops = file->f_op;
+        g_touch_orig_read = file->f_op->read;
+        g_touch_proxy_fops.read = touch_read_proxy;
+        g_touch_proxy_file = get_file(file);
+        touch_cache_device_caps(idev);
+        g_touch_input_dev = idev;
+        file->f_op = &g_touch_proxy_fops;
+        g_touch_proxy_installed = true;
+        spin_unlock_irqrestore(&g_touch_install_lock, flags);
+    }
 
     g_touch_status.installed = 1;
     g_touch_status.patched_uid = current_uid().val;
@@ -680,13 +701,20 @@ void touch_release_all(void)
 
 void touch_exit(void)
 {
-    touch_release_all();
+    touch_unregister_read_hook_now();
 
     if (g_touch_stop_work_initialized)
         cancel_work_sync(&g_touch_stop_read_work);
 
+    touch_release_all();
     mutex_lock(&g_touch_lock);
-    touch_unregister_read_hook_now();
+    if (g_touch_proxy_file) {
+        if (g_touch_orig_fops)
+            g_touch_proxy_file->f_op = g_touch_orig_fops;
+        fput(g_touch_proxy_file);
+        g_touch_proxy_file = NULL;
+    }
+    g_touch_orig_fops = NULL;
     g_touch_proxy_installed = false;
     g_touch_orig_read = NULL;
     g_touch_input_dev = NULL;
