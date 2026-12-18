@@ -1090,6 +1090,9 @@ static inline unsigned long read_sctlr_el1(void)
 
 // Vendor Hypervisor UID 查询接口，用于识别 EL2 侧厂商 hypervisor 服务。
 #ifndef ARM_SMCCC_VENDOR_HYP_CALL_UID_FUNC_ID
+#ifndef ARM_SMCCC_OWNER_VENDOR_HYP
+#define ARM_SMCCC_OWNER_VENDOR_HYP 6
+#endif
 #define ARM_SMCCC_VENDOR_HYP_CALL_UID_FUNC_ID ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL, ARM_SMCCC_SMC_32, ARM_SMCCC_OWNER_VENDOR_HYP, 0xff01)
 #endif
 

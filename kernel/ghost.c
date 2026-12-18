@@ -13,6 +13,30 @@
 #include "resolve.h"
 #include "ext/arm64_ghost/arm64_ghost_region.h"
 
+int (*qm_p4d_alloc)(struct mm_struct *, pgd_t *, unsigned long);
+int (*qm_pud_alloc)(struct mm_struct *, p4d_t *, unsigned long);
+int (*qm_pmd_alloc)(struct mm_struct *, pud_t *, unsigned long);
+int (*qm_pte_alloc)(struct mm_struct *, pmd_t *);
+
+static void QM_ghost_resolve_alloc(void)
+{
+	if (!qm_p4d_alloc)
+		qm_p4d_alloc = (int (*)(struct mm_struct *, pgd_t *,
+				       unsigned long))
+			QM_resolve_sym("__p4d_alloc");
+	if (!qm_pud_alloc)
+		qm_pud_alloc = (int (*)(struct mm_struct *, p4d_t *,
+				       unsigned long))
+			QM_resolve_sym("__pud_alloc");
+	if (!qm_pmd_alloc)
+		qm_pmd_alloc = (int (*)(struct mm_struct *, pud_t *,
+				       unsigned long))
+			QM_resolve_sym("__pmd_alloc");
+	if (!qm_pte_alloc)
+		qm_pte_alloc = (int (*)(struct mm_struct *, pmd_t *))
+			QM_resolve_sym("__pte_alloc");
+}
+
 /*
  * GHOST —— 无 VMA 的用户执行区（复用参考实现 arm64_ghost_region）
  *
@@ -76,6 +100,7 @@ int QM_ghost_reserve(pid_t tgid, u64 size, u64 near, u64 *base_out)
 	}
 
 	memset(&region, 0, sizeof(region));
+	QM_ghost_resolve_alloc();
 	r = arm64_ghost_region_reserve(tgid, (size_t)size, near, &region);
 	if (r) {
 		mutex_unlock(&g_ghost_lock);

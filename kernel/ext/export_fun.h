@@ -367,6 +367,17 @@ static inline struct mm_struct *get_mm_by_pid(pid_t pid)
 }
 
 /*
+ * 页表分配统一调用内核已有的 __p4d_alloc/__pud_alloc/__pmd_alloc/__pte_alloc。
+ * 它们的 arm64 实现内部会判断 init_mm 并调用 set_swapper_pgd，模块若直接用
+ * pgd_populate()/p*_alloc_one() 会把这些未导出符号带进模块；这里在运行时解析
+ * 内核函数指针，避免未导出符号，同时保持 3/4/5 级页表折叠语义。
+ */
+extern int (*qm_p4d_alloc)(struct mm_struct *, pgd_t *, unsigned long);
+extern int (*qm_pud_alloc)(struct mm_struct *, p4d_t *, unsigned long);
+extern int (*qm_pmd_alloc)(struct mm_struct *, pud_t *, unsigned long);
+extern int (*qm_pte_alloc)(struct mm_struct *, pmd_t *);
+
+/*
  为用户地址补齐页表层级并返回 PTE 指针。
  调用方必须已经持有 mmap_write_lock(mm)，本函数只分配页表页，不创建 VMA，
  适合调试/影子映射这类需要在空洞地址直接安装 PTE 的场景。
@@ -380,9 +391,7 @@ static inline pte_t *get_or_alloc_user_pte(struct mm_struct *mm, uint64_t vaddr)
 #ifndef __PAGETABLE_P4D_FOLDED
     if (pgd_none(*pgd))
     {
-        p4d_t *new_p4d = p4d_alloc_one(mm, vaddr);
-        if (!new_p4d) return NULL;
-        pgd_populate(mm, pgd, new_p4d);
+        if (!qm_p4d_alloc || qm_p4d_alloc(mm, pgd, vaddr)) return NULL;
     }
     else if (pgd_bad(*pgd)) return NULL;
 #endif
@@ -392,9 +401,7 @@ static inline pte_t *get_or_alloc_user_pte(struct mm_struct *mm, uint64_t vaddr)
 #ifndef __PAGETABLE_PUD_FOLDED
     if (p4d_none(*p4d))
     {
-        pud_t *new_pud = pud_alloc_one(mm, vaddr);
-        if (!new_pud) return NULL;
-        p4d_populate(mm, p4d, new_pud);
+        if (!qm_pud_alloc || qm_pud_alloc(mm, p4d, vaddr)) return NULL;
     }
     else if (p4d_bad(*p4d)) return NULL;
 #endif
@@ -404,9 +411,7 @@ static inline pte_t *get_or_alloc_user_pte(struct mm_struct *mm, uint64_t vaddr)
 #ifndef __PAGETABLE_PMD_FOLDED
     if (pud_none(*pud))
     {
-        pmd_t *new_pmd = pmd_alloc_one(mm, vaddr);
-        if (!new_pmd) return NULL;
-        pud_populate(mm, pud, new_pmd);
+        if (!qm_pmd_alloc || qm_pmd_alloc(mm, pud, vaddr)) return NULL;
     }
     else if (pud_bad(*pud)) return NULL;
 #endif
@@ -414,9 +419,7 @@ static inline pte_t *get_or_alloc_user_pte(struct mm_struct *mm, uint64_t vaddr)
     pmd_t *pmd = pmd_offset(pud, vaddr);
     if (pmd_none(*pmd))
     {
-        pgtable_t new_pte = pte_alloc_one(mm);
-        if (!new_pte) return NULL;
-        pmd_populate(mm, pmd, new_pte);
+        if (!qm_pte_alloc || qm_pte_alloc(mm, pmd)) return NULL;
     }
     else if (pmd_bad(*pmd)) return NULL;
 
@@ -522,7 +525,9 @@ __attribute__((no_sanitize("cfi", "kcfi"))) static void *execmem_alloc(void *fix
 
         pteval_t pte = READ_ONCE(pte_val(*ptep));
         pte &= ~PTE_PXN;
+#ifdef PTE_MAYBE_GP
         pte |= PTE_MAYBE_GP;
+#endif
         set_pte(ptep, __pte(pte));
     }
 

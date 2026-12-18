@@ -139,10 +139,12 @@ static inline uint64_t arm64_ghost_region_find_hole_locked(struct mm_struct *mm,
 // 在已持有内存映射写锁时补齐页表，并仅在空页表项上安装用户只读可执行映射。
 static inline int arm64_ghost_region_install_locked(struct mm_struct *mm, struct page **pages, unsigned int page_count, uint64_t user_va)
 {
-    for (unsigned int index = 0; index < page_count; index++)
+    unsigned int index;
+
+    for (index = 0; index < page_count; index++)
         if (!get_or_alloc_user_pte(mm, user_va + (uint64_t)index * PAGE_SIZE)) return -ENOMEM;
 
-    for (unsigned int index = 0; index < page_count; index++)
+    for (index = 0; index < page_count; index++)
     {
         uint64_t addr = user_va + (uint64_t)index * PAGE_SIZE;
         pte_t *ptep = get_user_pte(mm, addr);
@@ -150,7 +152,7 @@ static inline int arm64_ghost_region_install_locked(struct mm_struct *mm, struct
         if (pte_present(READ_ONCE(*ptep))) return -EEXIST;
     }
 
-    for (unsigned int index = 0; index < page_count; index++)
+    for (index = 0; index < page_count; index++)
     {
         uint64_t addr = user_va + (uint64_t)index * PAGE_SIZE;
         pte_t *ptep = get_user_pte(mm, addr);
@@ -171,6 +173,7 @@ static inline int arm64_ghost_region_install_locked(struct mm_struct *mm, struct
 // 分配并安装无区域描述符的用户只读可执行区域；near 为 0 时优先使用最高地址空洞。
 static inline int arm64_ghost_region_reserve(pid_t pid, size_t size, uint64_t near, struct arm64_ghost_region *region)
 {
+    unsigned int index;
     if (!region || !size || pid <= 0) return -EINVAL;
     if (region->pages || region->user_va) return -EBUSY;
     if (size > SIZE_MAX - (PAGE_SIZE - 1)) return -EOVERFLOW;
@@ -191,7 +194,7 @@ static inline int arm64_ghost_region_reserve(pid_t pid, size_t size, uint64_t ne
     }
 
     unsigned int allocated_count = 0;
-    for (unsigned int index = 0; index < page_count; index++)
+    for (index = 0; index < page_count; index++)
     {
         pages[index] = alloc_page(GFP_KERNEL | __GFP_ZERO);
         if (!pages[index])
@@ -241,13 +244,14 @@ err_release:
 // 将完整机器码写入已保留区域并同步指令缓存；未使用的尾部保持为零。
 static inline int arm64_ghost_region_write(struct arm64_ghost_region *region, const void *code, size_t size)
 {
+    unsigned int index;
     if (!region || !region->pages || !region->user_va || !code || !size) return -EINVAL;
     if (size > region->mapped_size) return -E2BIG;
 
     const uint8_t *source = code;
     size_t remaining = size;
 
-    for (unsigned int index = 0; index < region->page_count; index++)
+    for (index = 0; index < region->page_count; index++)
     {
         void *mapping = page_address(region->pages[index]);
         size_t chunk = min_t(size_t, remaining, PAGE_SIZE);
@@ -261,7 +265,7 @@ static inline int arm64_ghost_region_write(struct arm64_ghost_region *region, co
         }
     }
 
-    for (unsigned int index = 0; index < region->page_count; index++)
+    for (index = 0; index < region->page_count; index++)
     {
         void *mapping = page_address(region->pages[index]);
 
@@ -276,6 +280,7 @@ static inline int arm64_ghost_region_write(struct arm64_ghost_region *region, co
 // 清除仍指向本区域物理页的页表项，并释放全部物理页。
 static inline void arm64_ghost_region_destroy(struct arm64_ghost_region *region)
 {
+    unsigned int index;
     if (!region) return;
 
     if (region->pages && region->user_va && region->mm)
@@ -283,7 +288,7 @@ static inline void arm64_ghost_region_destroy(struct arm64_ghost_region *region)
         struct mm_struct *mm = region->mm;
 
         mmap_write_lock(mm);
-        for (unsigned int index = 0; index < region->page_count; index++)
+        for (index = 0; index < region->page_count; index++)
         {
             uint64_t addr = region->user_va + (uint64_t)index * PAGE_SIZE;
             pte_t *ptep = get_user_pte(mm, addr);
@@ -299,7 +304,7 @@ static inline void arm64_ghost_region_destroy(struct arm64_ghost_region *region)
 
     if (region->pages)
     {
-        for (unsigned int index = 0; index < region->page_count; index++)
+        for (index = 0; index < region->page_count; index++)
             if (region->pages[index]) __free_page(region->pages[index]);
         kvfree(region->pages);
     }
