@@ -1,1 +1,0 @@
-将/storage/emulated/0/项目/驱动源码/，文件夹中的文件夹和文件都上传到github仓库中，源码中有main.yml文件工作流直接配置即可 使用以下密钥创建并推送并配置触发工作流，REDACTED_GITHUB_TOKEN。

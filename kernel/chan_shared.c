@@ -85,7 +85,7 @@ static void chan_unpin_page(struct page *page)
 }
 
 /* 参考实现的进程名约定；可用参数改成自己的 */
-static char g_comm[TASK_COMM_LEN] = "WD";
+static char g_comm[TASK_COMM_LEN] = "QM";
 module_param_string(chan_comm, g_comm, sizeof(g_comm), 0644);
 MODULE_PARM_DESC(chan_comm, "共享页通道的客户端进程名（默认 LS）");
 

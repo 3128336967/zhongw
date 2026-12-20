@@ -9,7 +9,7 @@
  *   QM_chan_call(WREQ_VMEM_READ, ...);
  *   QM_chan_close();
  *
- * 前提：进程名必须等于内核参数 chan_comm（默认 "WD"），
+ * 前提：进程名必须等于内核参数 chan_comm（默认 "QM"），
  *       请求页必须落在内核参数 chan_page_va（默认 0x2025827000）。
  */
 
@@ -23,7 +23,7 @@
 #include <sys/syscall.h>
 
 #define QM_CHAN_DEFAULT_VA   0x2025827000ULL
-#define QM_CHAN_DEFAULT_COMM "WD"
+#define QM_CHAN_DEFAULT_COMM "QM"
 
 enum QM_req_op {
 	WREQ_NONE = 0,

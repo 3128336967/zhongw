@@ -170,7 +170,7 @@ struct cfg {
 	int  force_load;
 	int  gyro;
 	int  paras;
-	int  transport;	/* 1=hook 通道(ioctl) 2=共享页(WD) */
+	int  transport;	/* 1=hook 通道(ioctl) 2=共享页(QM) */
 	int  touch;	/* 1=开启触摸注入 */
 	int  touch_mode;	/* 0=接管真实触摸 1=新建虚拟触控 */
 };
@@ -252,10 +252,10 @@ static int ask_yn(const char *title, int def)
 }
 
 static const char *kParasArg[]  = { "off", "uring" };
-/* 通道选择：1=hook(ioctl) 2=共享页(WD)；共享页不挂 hook，最稳 */
+/* 通道选择：1=hook(ioctl) 2=共享页(QM)；共享页不挂 hook，最稳 */
 static const char *kTransportName[] = {
 	"ioctl-hook(内联/kprobe)",
-	"共享页(WD, 不挂 hook)",
+	"共享页(QM, 不挂 hook)",
 };
 static const char *kParasName[] = {
 	"PrctlHook",
@@ -584,7 +584,7 @@ int main(int argc, char **argv)
 			c.transport = cur + 1;
 		}
 		if (c.transport == 2)
-			k_dim("共享页通道：进程名需为 WD，请求页 0x2025827000");
+			k_dim("共享页通道：进程名需为 QM，请求页 0x2025827000");
 	}
 
 	choose_comm(&c);
