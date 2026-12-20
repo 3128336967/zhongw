@@ -7,6 +7,9 @@
 #include <linux/uaccess.h>
 #include <linux/rcupdate.h>
 #include <linux/string.h>
+#include <linux/workqueue.h>
+#include <linux/jiffies.h>
+#include <linux/fcntl.h>
 #include <linux/version.h>
 #include <generated/uapi/linux/version.h>
 #include "sym.h"
@@ -26,6 +29,17 @@ static bool g_sysfs_hidden;
 static struct kobject *g_saved_parent;
 static struct kset    *g_saved_kset;
 /*
+ * 刷入器探活用：模块隐藏后也要能让刷入器知道它已经加载，否则第二次
+ * 刷入会再 init_module 一份同名内核模块（重复 hook → 重启）。
+ *
+ * 探活方式是传无效 flags 调 delete_module：下面的 rmmod 兜底会把 module
+ * 链表临时挂回去，内核随即因 flags 非法返回 EINVAL，模块并不会被卸载。
+ * 这里过一小段时间自动重新摘链，保证“保留现有模块”时仍然隐藏。
+ */
+#define QM_PROBE_REHIDE_MS 1500
+static void modhide_rehide_work(struct work_struct *work);
+static DECLARE_DELAYED_WORK(g_rehide_work, modhide_rehide_work);
+/*
  * modules 链表头缓存。摘链前必须能解析到它，否则 restore 会失败，
  * 而 free_module() 会对一个没人挂过的 list 节点做 list_del → 写 LIST_POISON → panic。
  */
@@ -42,6 +56,35 @@ static struct list_head *modhide_modules_head(void)
 	if (!a || a == (unsigned long)-1)
 		return NULL;
 	return (struct list_head *)a;
+}
+static void modhide_rehide_work(struct work_struct *work)
+{
+	struct list_head *next, *prev;
+	bool rehidden = false;
+
+	(void)work;
+	if (READ_ONCE(g_list_hidden))
+		return;
+	mutex_lock(&g_modhide_lock);
+	if (!g_list_hidden) {
+		next = THIS_MODULE->list.next;
+		prev = THIS_MODULE->list.prev;
+		if (!modhide_kptr(next) || !modhide_kptr(prev) ||
+		    next == &THIS_MODULE->list ||
+		    prev == &THIS_MODULE->list) {
+			mutex_unlock(&g_modhide_lock);
+			pr_warn("[QM-modhide] 重新隐藏时链表状态异常, 跳过\n");
+			return;
+		}
+		list_del_rcu(&THIS_MODULE->list);
+		WRITE_ONCE(g_list_hidden, true);
+		rehidden = true;
+	}
+	mutex_unlock(&g_modhide_lock);
+	if (!rehidden)
+		return;
+	synchronize_rcu();
+	pr_info("[QM-modhide] 探活窗口结束, module 链表已重新隐藏\n");
 }
 int QM_modhide_state(void)
 {
@@ -71,7 +114,7 @@ int QM_modhide_list_hidden(void)
 static struct kprobe g_rmmod_kp;
 static bool g_rmmod_kp_on;
 
-static int modhide_rmmod_check(const char __user *uname)
+static int modhide_rmmod_check(const char __user *uname, unsigned int flags)
 {
 	/* 模块名最长 64 字节（MODULE_NAME_LEN 在不同版本里有不同定义，这里用字面量） */
 	char name[64];
@@ -89,6 +132,19 @@ static int modhide_rmmod_check(const char __user *uname)
 	}
 	if (!matched)
 		return 0;
+	if (flags & ~(unsigned int)(O_NONBLOCK | O_TRUNC)) {
+		/*
+		 * 无效 flags 只可能是刷入器探活：链表现在已经（或即将）
+		 * 被 QM_modhide_try_restore() 挂回去，内核会在校验 flags
+		 * 时返回 EINVAL，模块不会被卸载。窗口结束后自动隐藏。
+		 */
+		pr_info("[QM-modhide] 检测到探活请求(flags=0x%x), 临时恢复 module 链表\n",
+			flags);
+		if (QM_modhide_try_restore() == 0)
+			schedule_delayed_work(&g_rehide_work,
+					      msecs_to_jiffies(QM_PROBE_REHIDE_MS));
+		return 0;
+	}
 	pr_info("[QM-modhide] 检测到 rmmod, 先恢复 module 链表以便正常卸载\n");
 	QM_modhide_try_restore();
 	return 0;
@@ -102,14 +158,16 @@ static int modhide_rmmod_pre_ptregs(struct kprobe *p, struct pt_regs *regs)
 	(void)p;
 	if (!uregs || !modhide_kptr(uregs))
 		return 0;
-	return modhide_rmmod_check((const char __user *)uregs->regs[0]);
+	return modhide_rmmod_check((const char __user *)uregs->regs[0],
+				   (unsigned int)uregs->regs[1]);
 }
 
 /* 内核内部实现：regs[0] 直接就是 module name 用户指针 */
 static int modhide_rmmod_pre_direct(struct kprobe *p, struct pt_regs *regs)
 {
 	(void)p;
-	return modhide_rmmod_check((const char __user *)regs->regs[0]);
+	return modhide_rmmod_check((const char __user *)regs->regs[0],
+				   (unsigned int)regs->regs[1]);
 }
 
 static const struct {
@@ -265,6 +323,7 @@ int QM_modhide_restore(void)
 {
 	int ret;
 
+	cancel_delayed_work_sync(&g_rehide_work);
 	mutex_lock(&g_modhide_lock);
 	ret = modhide_restore_locked();
 	mutex_unlock(&g_modhide_lock);
@@ -292,6 +351,7 @@ int QM_modhide_try_restore(void)
 
 void QM_modhide_exit(void)
 {
+	cancel_delayed_work_sync(&g_rehide_work);
 	modhide_rmmod_unwatch();
 	mutex_lock(&g_modhide_lock);
 	/* 仍然隐藏时不清标志：清了会让 free_module 以为节点还在链表上 */

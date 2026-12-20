@@ -10,6 +10,8 @@
 #include <sys/wait.h>
 #include <sys/types.h>
 #include <sys/syscall.h>
+#include <sys/ioctl.h>
+#include <fcntl.h>
 
 #include "loader.h"
 #include "payload.h"
@@ -18,6 +20,16 @@
 
 #define CFG_PATH       "/data/local/tmp/QM.cfg"
 #define MOD_NAME       "QM"
+
+#define QM_RT_FD_PROBE      0x69Fu
+#define QM_CHAN_PROBE_OK    0x57434F4Eu
+#define QM_HOOK_PROBE_OLD   0x57444F4Eu
+
+#ifndef SYS_delete_module
+#ifdef __NR_delete_module
+#define SYS_delete_module __NR_delete_module
+#endif
+#endif
 
 #define K_RST "\033[0m"
 #define K_BLD "\033[1m"
@@ -373,6 +385,75 @@ static int module_loaded(void)
 	return found;
 }
 
+/*
+ * 模块隐藏后 /proc/modules 和 /sys/module 都看不到它，只查可见列表会把
+ * “已经刷入过”误判成“没刷过”，第二次 init_module 就会再装一份同名内核
+ * 模块，重复 hook 后直接重启。
+ *
+ * 两条不依赖可见性的探活路径：
+ *  1. transport=1 的 ioctl 通道还挂在系统中，用保留 fd 调一次探活 ioctl 即可；
+ *  2. 否则借模块自带的 rmmod 兜底：传无效 flags 调 delete_module，它会在
+ *     校验 flags 前把 module 链表临时挂回去，随后内核返回 EINVAL，模块不会
+ *     被卸载。新模块在探活窗口结束后会自动重新隐藏；没装驱动时这个调用
+ *     只有 EINVAL，没有副作用。
+ */
+static int probe_hook_channel(void)
+{
+	long r = (long)ioctl((int)QM_RT_FD_PROBE, 0UL, 0UL);
+
+	return r == (long)QM_CHAN_PROBE_OK || r == (long)QM_HOOK_PROBE_OLD;
+}
+
+static void probe_hidden_module(void)
+{
+#ifdef SYS_delete_module
+	long r = syscall(SYS_delete_module, MOD_NAME, 0xFFFFFFFFu);
+
+	(void)r;
+#endif
+}
+
+static int unload_module(int *errp)
+{
+#ifdef SYS_delete_module
+	long r;
+
+	errno = 0;
+	r = syscall(SYS_delete_module, MOD_NAME, O_NONBLOCK);
+	if (r == 0) {
+		if (errp)
+			*errp = 0;
+		return 0;
+	}
+	if (errp)
+		*errp = errno;
+	return -1;
+#else
+	char *rm[] = { "rmmod", MOD_NAME, NULL };
+	int rc = run(rm);
+
+	if (errp)
+		*errp = (rc == 0) ? 0 : EIO;
+	return (rc == 0) ? 0 : -1;
+#endif
+}
+
+static int module_present(void)
+{
+	int i;
+
+	if (module_loaded())
+		return 1;
+	if (probe_hook_channel())
+		return 1;
+	for (i = 0; i < 2; i++) {
+		probe_hidden_module();
+		if (module_loaded())
+			return 1;
+	}
+	return 0;
+}
+
 static void dump_dmesg(void)
 {
 	char *argv[] = { "sh", "-c",
@@ -547,7 +628,7 @@ int main(int argc, char **argv)
 	save_cfg(&c);
 
 do_load:
-	if (module_loaded()) {
+	if (module_present()) {
 		k_warn("检测到 %s 已刷入过", MOD_NAME);
 		if (!ask_yn("要卸载后重装吗", 1)) {
 			k_info("保留现有模块, 本次不卸载也不重复加载");
@@ -555,26 +636,32 @@ do_load:
 		}
 
 		{
-			char *rm[] = { "rmmod", MOD_NAME, NULL };
-			int i;
+			int uerr = 0;
+			int i, tried = 0;
 
 			printf("\n");
-			if (run(rm) != 0) {
-				k_err("卸载失败 (模块还在被调用 / 设备忙)");
-				if (!ask_yn("仍然继续加载新模块", 0)) {
-					k_dim("已中止");
-					return 0;
+			for (;;) {
+				if (unload_module(&uerr) == 0)
+					break;
+				if (!module_present()) {
+					k_info("旧模块已经不在内核里, 继续刷入");
+					break;
 				}
-			} else {
-				for (i = 0; i < 30 && module_loaded(); i++)
-					usleep(100000);
-				if (module_loaded()) {
-					k_err("%s 仍在内核里, 旧模块可能没卸干净", MOD_NAME);
-					if (!ask_yn("仍然继续加载新模块", 0)) {
-						k_dim("已中止");
-						return 0;
-					}
-				}
+				/* 探活窗口刚好结束时会触发一次 ENOENT，重试一次即可 */
+				if (tried++ == 0)
+					continue;
+				k_err("卸载失败 (%s)", uerr ? strerror(uerr)
+						     : "rmmod 失败");
+				k_err("旧模块仍在时继续加载会重复安装驱动并导致重启, 已中止");
+				k_err("请关闭占用驱动的程序后重试, 或重启手机再刷入");
+				return 1;
+			}
+			for (i = 0; i < 30 && module_loaded(); i++)
+				usleep(100000);
+			if (module_present()) {
+				k_err("%s 仍在内核里, 旧模块可能没卸干净", MOD_NAME);
+				k_err("继续加载会重复安装驱动并导致重启, 已中止");
+				return 1;
 			}
 		}
 	}
