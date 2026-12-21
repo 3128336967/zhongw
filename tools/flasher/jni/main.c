@@ -187,6 +187,7 @@ struct cfg {
 	int  transport;	/* 1=hook 通道(ioctl) 2=共享页(QM) */
 	int  touch;	/* 1=开启触摸注入 */
 	int  touch_mode;	/* 0=接管真实触摸 1=新建虚拟触控 */
+	int  use_vivo;	/* 1=VIVO/iQOO 专用模块 0=通用 -1=未保存，按机型判断 */
 };
 
 static int brand_is_oppo(void)
@@ -209,6 +210,25 @@ static int brand_is_oppo(void)
 	return hit;
 }
 
+static int brand_is_vivo(void)
+{
+	FILE *pf = popen("getprop ro.product.brand 2>/dev/null; "
+			 "getprop ro.product.manufacturer 2>/dev/null", "r");
+	char b[256] = {0};
+	int hit = 0;
+
+	if (!pf)
+		return 0;
+	while (fgets(b, sizeof(b), pf)) {
+		if (strcasestr(b, "vivo") || strcasestr(b, "iqoo")) {
+			hit = 1;
+			break;
+		}
+	}
+	pclose(pf);
+	return hit;
+}
+
 static void cfg_defaults(struct cfg *c)
 {
 	memset(c, 0, sizeof(*c));
@@ -222,6 +242,7 @@ static void cfg_defaults(struct cfg *c)
 	c->force_load    = 1;
 	c->gyro          = 1;
 	c->paras         = 0;
+	c->use_vivo      = -1;
 }
 
 static int read_line(char *buf, size_t cap)
@@ -330,6 +351,10 @@ static void load_cfg(struct cfg *c)
 		else if (!strcmp(line, "force_load"))    c->force_load    = atoi(v) != 0;
 		else if (!strcmp(line, "gyro"))          c->gyro          = atoi(v) != 0;
 		else if (!strcmp(line, "paras"))         c->paras         = atoi(v);
+		else if (!strcmp(line, "transport"))     c->transport     = atoi(v);
+		else if (!strcmp(line, "touch"))         c->touch         = atoi(v) != 0;
+		else if (!strcmp(line, "touch_mode"))    c->touch_mode    = atoi(v) != 0;
+		else if (!strcmp(line, "use_vivo"))      c->use_vivo      = atoi(v) ? 1 : 0;
 		}
 	fclose(f);
 }
@@ -349,6 +374,10 @@ static void save_cfg(const struct cfg *c)
 	fprintf(f, "force_load=%d\n",    c->force_load);
 	fprintf(f, "gyro=%d\n",          c->gyro);
 	fprintf(f, "paras=%d\n",         c->paras);
+	fprintf(f, "transport=%d\n",     c->transport);
+	fprintf(f, "touch=%d\n",         c->touch);
+	fprintf(f, "touch_mode=%d\n",    c->touch_mode);
+	fprintf(f, "use_vivo=%d\n",      c->use_vivo);
 	fclose(f);
 	putchar('\n');
 	fflush(stdout);
@@ -435,6 +464,28 @@ static int check_driver_state(void)
 	r = (long)ioctl((int)(QM_RT_FD_BASE + (QM_OP_CHAN_INFO & 0xFFu)),
 			(unsigned long)&h, 0UL);
 	return r == (long)QM_CHAN_INFO_MAGIC ? 0 : 2;
+}
+
+static int load_driver_image(int use_vivo, unsigned char **image,
+			     size_t *image_len)
+{
+	unsigned char *new_image = NULL;
+	size_t new_len = 0;
+	int prc;
+
+	QM_payload_set_family(use_vivo ? "vivo" : "");
+	prc = QM_payload_get_image(&new_image, &new_len);
+	if (prc != WPE_OK) {
+		free(new_image);
+		return prc;
+	}
+	if (*image) {
+		memset(*image, 0, *image_len);
+		free(*image);
+	}
+	*image = new_image;
+	*image_len = new_len;
+	return 0;
 }
 
 static void probe_hidden_module(void)
@@ -531,39 +582,43 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
+	cfg_defaults(&c);
+
+	int have_cfg = (access(CFG_PATH, R_OK) == 0);
+	struct cfg old;
+	int use_vivo = brand_is_vivo();
+
+	if (have_cfg) {
+		cfg_defaults(&old);
+		load_cfg(&old);
+		if (old.use_vivo >= 0)
+			use_vivo = old.use_vivo;
+	}
+
 	/*
 	 * 刷入器完全本地化：只使用内嵌载荷，解到内存后直接 init_module。
-	 * 不接受外部 ko 路径，也不写任何 .ko 文件。
+	 * 必须先定 family：读上次配置/开机早加载如果不带 family，会在 vivo
+	 * 6.1.145 上选中 6.1.155 通用模块，而不是 vivo 专用模块。
 	 */
-	{
-		int prc;
-
-		QM_payload_set_family("");
-		prc = QM_payload_get_image(&image, &image_len);
-		if (prc != WPE_OK) {
-			k_err("内嵌载荷没解出来 rc=%d", prc);
-			return 1;
-		}
+	if (load_driver_image(use_vivo, &image, &image_len) != 0) {
+		k_err("内嵌载荷没解出来");
+		return 1;
 	}
 	k_info("目标: 内嵌驱动（内存加载，%zu 字节，不落盘）", image_len);
 
-	cfg_defaults(&c);
-
-	if (access(CFG_PATH, R_OK) == 0) {
-		struct cfg old;
-
-		cfg_defaults(&old);
-		load_cfg(&old);
-		printf(K_GRY "上次配置: 驱动隐藏 %s · pid隐藏 %s · GPU隐藏 %s · 陀螺仪 %s · 通讯 %s" K_RST "\n",
+	if (have_cfg) {
+		printf(K_GRY "上次配置: 驱动隐藏 %s · pid隐藏 %s · GPU隐藏 %s · 陀螺仪 %s · 通讯 %s · 驱动 %s" K_RST "\n",
 		      old.hide_driver ? "开" : "关", old.hide_pid ? "开" : "关",
 		      old.hide_gpu ? "开" : "关", old.gyro ? "开" : "关",
-		      kParasArg[(old.paras >= 0 && old.paras < PARAS_CNT) ? old.paras : 0]);
+		      kParasArg[(old.paras >= 0 && old.paras < PARAS_CNT) ? old.paras : 0],
+		      use_vivo ? "VIVO/iQOO" : "通用");
 		if (!old.gyro)
 			k_warn("上次陀螺仪控制是关闭的; 关掉它自瞄就没有改写通道了");
 		printf(TAG " " K_YEL "使用上次配置" K_RST " " K_DIM "[1-是/2-否]：" K_RST);
 		fflush(stdout);
 		if (read_line(line, sizeof(line)) == 0 && line[0] != '2') {
 			c = old;
+			c.use_vivo = use_vivo;
 			if (!c.gyro) {
 				k_warn("陀螺仪控制当前是 [关] —— 自瞄不会有任何效果");
 				c.gyro = ask01("陀螺仪控制", 1);
@@ -573,33 +628,22 @@ int main(int argc, char **argv)
 	}
 
 	section(">>>驱动加载<<<");
-	printf(TAG " " K_YEL "是否使用 VIVO/iQOO 专用驱动" K_RST " " K_DIM "[1-是/2-否] 默认:2：" K_RST);
+	printf(TAG " " K_YEL "是否使用 VIVO/iQOO 专用驱动" K_RST " " K_DIM "[1-是/2-否] 默认:%d：" K_RST,
+	       use_vivo ? 1 : 2);
 	fflush(stdout);
 	{
-		int use_vivo = 0;
+		int want_vivo = use_vivo;
 
-		if (read_line(line, sizeof(line)) == 0 && line[0] == '1')
-			use_vivo = 1;
-		QM_payload_set_family(use_vivo ? "vivo" : "");
-		if (use_vivo) {
-			k_dim("将刷入 VIVO/iQOO 专用驱动");
-			{
-				unsigned char *new_image = NULL;
-				size_t new_len = 0;
-				int prc = QM_payload_get_image(&new_image, &new_len);
-
-				if (prc == WPE_OK) {
-					memset(image, 0, image_len);
-					free(image);
-					image = new_image;
-					image_len = new_len;
-				} else {
-					k_warn("专用驱动切换失败 rc=%d, 保留当前驱动", prc);
-				}
-			}
-		} else {
-			k_dim("将刷入通用驱动");
+		if (read_line(line, sizeof(line)) == 0 && line[0])
+			want_vivo = atoi(line) == 1;
+		if (want_vivo != use_vivo) {
+			if (load_driver_image(want_vivo, &image, &image_len) == 0)
+				use_vivo = want_vivo;
+			else
+				k_warn("专用驱动切换失败, 保留当前驱动");
 		}
+		c.use_vivo = use_vivo;
+		k_dim(use_vivo ? "将刷入 VIVO/iQOO 专用驱动" : "将刷入通用驱动");
 	}
 
 	{
