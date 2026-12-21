@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/types.h>
+#include <sys/utsname.h>
 #include <sys/syscall.h>
 #include <sys/ioctl.h>
 #include <fcntl.h>
@@ -227,6 +228,29 @@ static int brand_is_vivo(void)
 	}
 	pclose(pf);
 	return hit;
+}
+
+/* 只有当前内核版本在 payload 中确有同版本的 vivo 专用模块时才自动选 vivo */
+static int vivo_payload_exact(void)
+{
+	struct utsname u;
+	int maj, min, pat, i;
+
+	if (uname(&u) != 0)
+		return 0;
+	if (sscanf(u.release, "%d.%d.%d", &maj, &min, &pat) != 3)
+		return 0;
+	for (i = 0; i < QM_payload_cnt; i++) {
+		const struct QM_payload *p = &QM_payloads[i];
+		int pmaj, pmin, ppat;
+
+		if (!p->family || strcmp(p->family, "vivo"))
+			continue;
+		if (sscanf(p->kver, "%d.%d.%d", &pmaj, &pmin, &ppat) == 3 &&
+		    pmaj == maj && pmin == min && ppat == pat)
+			return 1;
+	}
+	return 0;
 }
 
 static void cfg_defaults(struct cfg *c)
@@ -586,7 +610,7 @@ int main(int argc, char **argv)
 
 	int have_cfg = (access(CFG_PATH, R_OK) == 0);
 	struct cfg old;
-	int use_vivo = brand_is_vivo();
+	int use_vivo = brand_is_vivo() && vivo_payload_exact();
 
 	if (have_cfg) {
 		cfg_defaults(&old);
