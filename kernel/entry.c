@@ -77,6 +77,7 @@ static void QM_target_cleanup(pid_t tgid)
 	ipibp_ptrace_clear_all();
 	ipibp_tid_clear_all();
 	(void)QM_ghost_destroy(tgid);
+	kgsl_forget_pid(tgid);
 	QMcfg_forget_pid(tgid);
 }
 
@@ -709,6 +710,13 @@ static long dispatch_ioctl(unsigned int cmd, unsigned long arg)
 			return -EFAULT;
 		return 0;
 	}
+	case OP_CHAN_INFO:
+		return (long)QM_CHAN_INFO_MAGIC;
+	case OP_HIDE_MASK:
+		if (arg > 3)
+			return -EINVAL;
+		QMcfg_set_hide_mask((unsigned int)arg);
+		return 0;
 	case OP_MODULE_HIDE:
 		return QM_modhide_init();
 	case OP_MODULE_SHOW:

@@ -22,6 +22,22 @@ int kgsl_hide_pid(pid_t pid)
 	return 0;
 }
 EXPORT_SYMBOL(kgsl_hide_pid);
+void kgsl_forget_pid(pid_t pid)
+{
+	int i, j = 0;
+
+	if (pid <= 0)
+		return;
+	for (i = 0; i < hidden_count; i++) {
+		if (hidden_pids[i] == pid)
+			continue;
+		hidden_pids[j++] = hidden_pids[i];
+	}
+	for (; j < hidden_count; j++)
+		hidden_pids[j] = 0;
+	hidden_count = j;
+}
+EXPORT_SYMBOL(kgsl_forget_pid);
 bool kgsl_is_hidden(pid_t pid)
 {
 	int i;

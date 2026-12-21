@@ -2,6 +2,7 @@
 #define _KGSL_H_
 #include <linux/kernel.h>
 int kgsl_hide_pid(pid_t pid);
+void kgsl_forget_pid(pid_t pid);
 bool kgsl_is_hidden(pid_t pid);
 int kgsl_hook_install(void);
 void kgsl_hook_remove(void);

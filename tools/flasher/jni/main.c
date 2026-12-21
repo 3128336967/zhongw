@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <string.h>
@@ -21,9 +22,21 @@
 #define CFG_PATH       "/data/local/tmp/QM.cfg"
 #define MOD_NAME       "QM"
 
+#define QM_RT_FD_BASE       0x5A0u
 #define QM_RT_FD_PROBE      0x69Fu
 #define QM_CHAN_PROBE_OK    0x57434F4Eu
 #define QM_HOOK_PROBE_OLD   0x57444F4Eu
+#define QM_OP_CHAN_INFO     (0x574E0000u + 0x65u)
+#define QM_CHAN_INFO_MAGIC  0x514D0002u
+
+/* 与 kernel/hookch.h 的 struct QM_rt_hdr 布局一致 */
+struct qm_rt_hdr {
+	uint32_t pid;
+	uint32_t pad;
+	uint64_t a;
+	uint64_t b;
+	uint64_t c;
+} __attribute__((packed));
 
 #ifndef SYS_delete_module
 #ifdef __NR_delete_module
@@ -405,6 +418,25 @@ static int probe_hook_channel(void)
 	return r == (long)QM_CHAN_PROBE_OK || r == (long)QM_HOOK_PROBE_OLD;
 }
 
+/*
+ * 启动器刷入前快速检查：
+ *   0 = 驱动通道可用且协议版本匹配（重启后被开机脚本加载，可直接用）
+ *   2 = 通道可用但驱动不支持新协议（旧驱动，需要更新）
+ *   1 = 没有可用通道
+ */
+static int check_driver_state(void)
+{
+	struct qm_rt_hdr h;
+	long r;
+
+	if (!probe_hook_channel())
+		return 1;
+	memset(&h, 0, sizeof(h));
+	r = (long)ioctl((int)(QM_RT_FD_BASE + (QM_OP_CHAN_INFO & 0xFFu)),
+			(unsigned long)&h, 0UL);
+	return r == (long)QM_CHAN_INFO_MAGIC ? 0 : 2;
+}
+
 static void probe_hidden_module(void)
 {
 #ifdef SYS_delete_module
@@ -471,6 +503,11 @@ int main(int argc, char **argv)
 	size_t image_len = 0;
 	struct cfg c;
 	char line[64];
+
+	for (int i = 1; i < argc; i++) {
+		if (!strcmp(argv[i], "--check"))
+			return check_driver_state();
+	}
 
 	banner(argc, argv);
 

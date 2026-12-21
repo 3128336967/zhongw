@@ -17,6 +17,13 @@ static bool cfg_hide_pid = true;
 static bool cfg_hide_gpu = true;
 static bool cfg_oppo_backdoor = true;
 static bool cfg_force_load = true;
+/*
+ * 运行时绑定隐藏开关：bit0=进程隐藏，bit1=GPU 隐藏。
+ * 模块参数 hide_pid/hide_gpu 是只读的；工具需要在模块隐藏（sysfs 不存在）
+ * 时也能关闭“绑定目标后隐藏游戏自己”，因此通过 OP_HIDE_MASK 单独控制。
+ * 默认仍为 3，保持原有行为。
+ */
+static unsigned int cfg_bind_hide_mask = 3;
 static char *cfg_oppo_procs = "oplus_mem,oplus_nvme,oplus_health,oplus_vooc,"
 			      "hmbird_pid,hmbird_tgid,hbp_pid,onepower,"
 			      "inte_ko,inte_systbl,inte_status";
@@ -31,6 +38,14 @@ static pid_t g_bound_tgid;
 bool QMcfg_hide_driver_on(void)
 {
 	return cfg_hide_driver;
+}
+void QMcfg_set_hide_mask(unsigned int mask)
+{
+	cfg_bind_hide_mask = mask & 3u;
+}
+unsigned int QMcfg_get_hide_mask(void)
+{
+	return cfg_bind_hide_mask;
 }
 static const char *const g_QM_keep_pids[] = {
 	"system_server", "zygote", "zygote64", "surfaceflinger", "installd",
@@ -91,11 +106,11 @@ void QMcfg_bind_pid(pid_t tgid)
 	g_bound_tgid = tgid;
 	ret = ace_set_pid((u32)tgid);
 	pr_info("[QM-cfg] bind tgid=%d ace=%d\n", tgid, ret);
-	if (cfg_hide_pid) {
+	if (cfg_hide_pid && (cfg_bind_hide_mask & 1u)) {
 		ret = hide_process(tgid);
 		pr_info("[QM-cfg] hide_process(%d)=%d\n", tgid, ret);
 	}
-	if (cfg_hide_gpu) {
+	if (cfg_hide_gpu && (cfg_bind_hide_mask & 2u)) {
 		if (!g_gpu_hooked) {
 			ret = kgsl_hook_install();
 			g_gpu_hooked = (ret == 0);
@@ -138,9 +153,9 @@ static void QMcfg_hide_oppo_procs(void)
 int QMcfg_init(void)
 {
 	pr_info("[QM-cfg] hide_driver=%d hide_pid=%d hide_gpu=%d "
-		"oppo_backdoor=%d force_load=%d\n",
+		"oppo_backdoor=%d force_load=%d bind_hide_mask=%u\n",
 		(int)cfg_hide_driver, (int)cfg_hide_pid, (int)cfg_hide_gpu,
-		(int)cfg_oppo_backdoor, (int)cfg_force_load);
+		(int)cfg_oppo_backdoor, (int)cfg_force_load, cfg_bind_hide_mask);
 	QMcfg_hide_oppo_procs();
 	return 0;
 }

@@ -43,6 +43,9 @@ enum OPERATIONS
 	OP_MODULE_STATE         = QM_OP_BASE + 0x62,
 	OP_DIAG                 = QM_OP_BASE + 0x63,
 	OP_PARAS_STATE          = QM_OP_BASE + 0x64,
+	/* 通道能力探测/绑定隐藏开关（不依赖 sysfs，模块隐藏后也可用） */
+	OP_CHAN_INFO            = QM_OP_BASE + 0x65,
+	OP_HIDE_MASK            = QM_OP_BASE + 0x66,
 	OP_TOUCH                = QM_OP_BASE + 0x70,
 	OP_TOUCH_STATUS         = QM_OP_BASE + 0x71,
 	OP_KSGYRO_SETUP         = QM_OP_BASE + 0x73,
@@ -74,6 +77,7 @@ enum OPERATIONS
 	OP_VINPUT_EVENT         = QM_OP_BASE + 0xB9,
 	OP_VINPUT_ACTIVE        = QM_OP_BASE + 0xBA,
 };
+#define QM_CHAN_INFO_MAGIC 0x514D0002u
 enum READ_MODE
 {
 	MODE_FAST = 0,

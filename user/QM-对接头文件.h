@@ -26,6 +26,7 @@
 #define QM_CHAN_FD         0x5745u
 #define QM_RT_FD_BASE      0x5A0u
 #define QM_RT_FD_PROBE     (QM_RT_FD_BASE + 0xFFu)
+#define QM_CHAN_INFO_MAGIC 0x514D0002u
 
 struct QM_rt_hdr {
 	uint32_t pid;
@@ -341,6 +342,8 @@ enum OPERATIONS
 	OP_MODULE_STATE         = QM_OP_BASE + 0x62,
 	OP_DIAG                 = QM_OP_BASE + 0x63,
 	OP_PARAS_STATE          = QM_OP_BASE + 0x64,
+	OP_CHAN_INFO            = QM_OP_BASE + 0x65,
+	OP_HIDE_MASK            = QM_OP_BASE + 0x66,
 
 	OP_TOUCH                = QM_OP_BASE + 0x70,
 	OP_TOUCH_STATUS         = QM_OP_BASE + 0x71,
@@ -864,6 +867,23 @@ public:
 	int module_state()
 	{
 		return (int)xfer(OP_MODULE_STATE, (uintptr_t)0);
+	}
+
+	/* 新驱动能力探测：返回 QM_CHAN_INFO_MAGIC，旧驱动返回负错误码/-ENOTTY */
+	long channel_info()
+	{
+		return xfer(OP_CHAN_INFO, (uintptr_t)0);
+	}
+
+	/*
+	 * 运行期绑定隐藏开关（bit0=进程隐藏，bit1=GPU 隐藏）。
+	 * 通过 ioctl 通道设置，不依赖 /sys/module/QM（模块隐藏后 sysfs 不存在）。
+	 */
+	int set_bind_hide_mask(unsigned int mask)
+	{
+		if (mask > 3u)
+			return -1;
+		return (int)xfer(OP_HIDE_MASK, (uintptr_t)mask);
 	}
 
 	int diag_text(char *buf, size_t len)
