@@ -738,7 +738,7 @@ long QM_dispatch_ioctl(unsigned int cmd, unsigned long arg)
 	long ret;
 
 	spin_lock_irqsave(&g_dispatch_gate, flags);
-	if (READ_ONCE(g_QM_unloading)) {
+	if (READ_ONCE(g_QM_unloading) || QM_tw_blocked()) {
 		spin_unlock_irqrestore(&g_dispatch_gate, flags);
 		return -ENODEV;
 	}
@@ -746,7 +746,7 @@ long QM_dispatch_ioctl(unsigned int cmd, unsigned long arg)
 	spin_unlock_irqrestore(&g_dispatch_gate, flags);
 
 	mutex_lock(&g_dispatch_lock);
-	if (READ_ONCE(g_QM_unloading))
+	if (READ_ONCE(g_QM_unloading) || QM_tw_blocked())
 		ret = -ENODEV;
 	else
 		ret = dispatch_ioctl(cmd, arg);
@@ -841,16 +841,27 @@ static int __init driver_entry(void)
 		 * 否则模块被摘出 modules 链表后：rmmod 按名字找不到（ENODEV）、
 		 * OP_MODULE_SHOW 也进不来 → 模块永远下不掉，只能重启。
 		 */
-		if (QMcfg_hide_driver_on()) {
+		{
 			int live = QM_hook_state() ||
 				   QM_chan_shared_state() ||
 				   paras_hooks();
 
-			if (transport != 0 && live) {
-				QM_modhide_init();
-			} else {
-				pr_warn("[QM] 没有可用的用户态入口, 跳过模块隐藏"
-					"(否则 rmmod 将不可用); 需要隐藏请加 modhide 显式打开\n");
+			/*
+			 * 即使不隐藏模块，只要存在 ioctl/paras 通道，就挂上
+			 * delete_module 入口的 kprobe：卸载前它会取消挂起的
+			 * task_work，避免在途请求把模块引用固定住。
+			 */
+			if (transport != 0 && live)
+				(void)QM_modhide_watch_rmmod();
+
+			if (QMcfg_hide_driver_on()) {
+				if (transport != 0 && live) {
+					if (QM_modhide_init() != 0)
+						pr_warn("[QM] 模块隐藏跳过(rmmod 兜底不可用)\n");
+				} else {
+					pr_warn("[QM] 没有可用的用户态入口, 跳过模块隐藏"
+						"(否则 rmmod 将不可用); 需要隐藏请加 modhide 显式打开\n");
+				}
 			}
 		}
 	}

@@ -14,6 +14,7 @@
 #include <generated/uapi/linux/version.h>
 #include "sym.h"
 #include "modhide.h"
+#include "hookch.h"
 
 static int modhide = QM_MODHIDE_FULL;
 module_param(modhide, int, 0644);
@@ -120,8 +121,6 @@ static int modhide_rmmod_check(const char __user *uname, unsigned int flags)
 	char name[64];
 	bool matched = false;
 
-	if (!READ_ONCE(g_list_hidden))
-		return 0;
 	memset(name, 0, sizeof(name));
 	if (!(uname && __copy_from_user_inatomic(name, uname, sizeof(name) - 1))) {
 		if (name[0] && !strncmp(name, THIS_MODULE->name, sizeof(name) - 1))
@@ -133,6 +132,8 @@ static int modhide_rmmod_check(const char __user *uname, unsigned int flags)
 	if (!matched)
 		return 0;
 	if (flags & ~(unsigned int)(O_NONBLOCK | O_TRUNC)) {
+		if (!READ_ONCE(g_list_hidden))
+			return 0;
 		/*
 		 * 无效 flags 只可能是刷入器探活：链表现在已经（或即将）
 		 * 被 QM_modhide_try_restore() 挂回去，内核会在校验 flags
@@ -145,8 +146,19 @@ static int modhide_rmmod_check(const char __user *uname, unsigned int flags)
 					      msecs_to_jiffies(QM_PROBE_REHIDE_MS));
 		return 0;
 	}
-	pr_info("[QM-modhide] 检测到 rmmod, 先恢复 module 链表以便正常卸载\n");
-	QM_modhide_try_restore();
+	/*
+	 * 真正卸载前：
+	 *  1. 暂停新的 task_work 入队，并取消还没执行的队列项，释放它们
+	 *     持有的模块引用；否则内核 try_stop_module() 会以 EWOULDBLOCK
+	 *     拒绝卸载，表现为刷入器一直卡在“卸载失败”。
+	 *  2. 模块隐藏时把链表项挂回去，让 find_module(name) 能找到。
+	 * 正在执行的回调只能等它自然结束，刷入器会稍后重试。
+	 */
+	QM_tw_quiesce_for_rmmod();
+	if (READ_ONCE(g_list_hidden)) {
+		pr_info("[QM-modhide] 检测到 rmmod, 恢复 module 链表以便正常卸载\n");
+		QM_modhide_try_restore();
+	}
 	return 0;
 }
 
@@ -180,12 +192,12 @@ static const struct {
 	{ "sys_delete_module", modhide_rmmod_pre_direct },
 };
 
-static void modhide_rmmod_watch(void)
+int QM_modhide_watch_rmmod(void)
 {
 	int i;
 
 	if (g_rmmod_kp_on)
-		return;
+		return 0;
 	for (i = 0; i < (int)ARRAY_SIZE(g_rmmod_syms); i++) {
 		memset(&g_rmmod_kp, 0, sizeof(g_rmmod_kp));
 		g_rmmod_kp.symbol_name = g_rmmod_syms[i].name;
@@ -194,10 +206,11 @@ static void modhide_rmmod_watch(void)
 			g_rmmod_kp_on = true;
 			pr_info("[QM-modhide] rmmod 兜底已挂: %s\n",
 				g_rmmod_syms[i].name);
-			return;
+			return 0;
 		}
 	}
 	pr_warn("[QM-modhide] rmmod 兜底挂不上, 摘链后 rmmod 可能报 not found\n");
+	return -ENOENT;
 }
 
 static void modhide_rmmod_unwatch(void)
@@ -221,6 +234,15 @@ int QM_modhide_init(void)
 	if (g_list_hidden || g_sysfs_hidden) {
 		mutex_unlock(&g_modhide_lock);
 		return 0;
+	}
+	/*
+	 * 链表一旦摘掉就只能靠 delete_module 入口的 kprobe 找回来；
+	 * 这个兜底没挂上时绝不能隐藏，否则 rmmod 永远报 module not found。
+	 */
+	if (!g_rmmod_kp_on) {
+		mutex_unlock(&g_modhide_lock);
+		pr_err("[QM-modhide] rmmod 兜底未就绪, 拒绝隐藏 module 链表\n");
+		return -EOPNOTSUPP;
 	}
 	/*
 	 * 摘链前先确认能恢复：解析不到 modules 链表头就放弃隐藏，
@@ -264,7 +286,6 @@ int QM_modhide_init(void)
 	g_list_hidden = true;
 	mutex_unlock(&g_modhide_lock);
 	synchronize_rcu();
-	modhide_rmmod_watch();
 	pr_info("[QM-modhide] module 链表已摘除: /proc/modules / lsmod 均不可见\n");
 	return 0;
 }

@@ -120,8 +120,9 @@ static void banner(int argc, char **argv)
     if (!auth_verify_direct(payload.card_key, payload.token, payload.machine_code))
     {
         fprintf(stderr, "验证失败\n");
-        exit(0);
+        exit(-1);
     }
+    
     fprintf(stderr, "[auth] 验证成功\n");
     fputs(K_MAG "<<<Welcome to QM Ver.1.0 load Driver>>>" K_RST, stdout);
 	fputs(K_CYA K_BLD
@@ -637,7 +638,7 @@ do_load:
 
 		{
 			int uerr = 0;
-			int i, tried = 0;
+			int i, tries = 0;
 
 			printf("\n");
 			for (;;) {
@@ -647,14 +648,19 @@ do_load:
 					k_info("旧模块已经不在内核里, 继续刷入");
 					break;
 				}
-				/* 探活窗口刚好结束时会触发一次 ENOENT，重试一次即可 */
-				if (tried++ == 0)
-					continue;
-				k_err("卸载失败 (%s)", uerr ? strerror(uerr)
-						     : "rmmod 失败");
-				k_err("旧模块仍在时继续加载会重复安装驱动并导致重启, 已中止");
-				k_err("请关闭占用驱动的程序后重试, 或重启手机再刷入");
-				return 1;
+				/*
+				 * 驱动会优先取消尚未执行的 task_work；已经进入
+				 * 处理函数的请求还要等它自己跑完。
+				 * 每 100ms 重试一次，最多等 3 秒。
+				 */
+				if (tries++ >= 30) {
+					k_err("卸载失败 (%s)", uerr ? strerror(uerr)
+							     : "rmmod 失败");
+					k_err("驱动仍有在途请求未结束, 已中止");
+					k_err("请关闭占用驱动的程序后重试, 或重启手机再刷入");
+					return 1;
+				}
+				usleep(100000);
 			}
 			for (i = 0; i < 30 && module_loaded(); i++)
 				usleep(100000);

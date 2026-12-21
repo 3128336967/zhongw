@@ -2,6 +2,9 @@
 #define _QM_HOOKCH_H_
 
 #include <linux/types.h>
+#include <linux/list.h>
+
+struct task_struct;
 
 #define QM_HOOK_OPT		0x5744u
 #define QM_CHAN_FD		0x5745u
@@ -45,5 +48,24 @@ void QM_hook_quiesce(void);
 int  QM_hook_state(void);
 const char *QM_hook_engine(void);
 void QM_hook_chan_key(const u8 **key, unsigned int *len);
+
+/*
+ * 延迟到 task_work 执行的请求（kretprobe/paras 兜底通道）。
+ * 原来的实现每次请求都用 try_module_get(THIS_MODULE) 把模块“钉住”，
+ * 只要还有一个请求在返回用户的路上，rmmod 就会被内核以 EWOULDBLOCK
+ * 拒绝。这里统一登记这些回调，卸载前取消尚未执行的队列项并短暂暂停
+ * 新入队，正在执行的回调自然结束后下次卸载即可通过。
+ */
+struct qm_tw {
+	struct callback_head cb;
+	struct task_struct *task;
+	struct list_head node;
+	void (*run)(struct qm_tw *);
+};
+
+void QM_tw_init(void);
+int  QM_tw_submit(struct qm_tw *tw, void (*run)(struct qm_tw *));
+void QM_tw_quiesce_for_rmmod(void);
+bool QM_tw_blocked(void);
 
 #endif

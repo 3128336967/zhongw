@@ -4,6 +4,9 @@
 #include <linux/percpu.h>
 #include <linux/atomic.h>
 #include <linux/sched.h>
+#include <linux/sched/task.h>
+#include <linux/list.h>
+#include <linux/jiffies.h>
 #include <linux/capability.h>
 #include <linux/uidgid.h>
 #include <linux/ptrace.h>
@@ -60,25 +63,155 @@ typedef int (*qm_task_work_add_t)(struct task_struct *,
 typedef int (*qm_task_work_add_t)(struct task_struct *,
 				  struct callback_head *, bool);
 #endif
+/*
+ * 6.12 起 task_work_cancel() 变成了按 callback 指针取消；
+ * 旧的按函数指针取消版本改名为 task_work_cancel_func()。
+ * 两者返回值都是被取消的 callback，签名在这里统一。
+ */
+typedef struct callback_head *(*qm_task_work_cancel_t)(
+	struct task_struct *, void (*)(struct callback_head *));
 static qm_task_work_add_t qm_task_work_add_ptr;
+static qm_task_work_cancel_t qm_task_work_cancel_ptr;
+static LIST_HEAD(g_tw_list);
+static DEFINE_SPINLOCK(g_tw_lock);
+static unsigned long g_tw_block_until;
 
-/* task_work_add 在 GKI 上不导出，初始化阶段解析一次，kprobe 回调里只调指针。 */
-static void qm_task_work_resolve(void)
+#define QM_TW_BLOCK_MS	2000
+
+/*
+ * 删除模块前暂停 2 秒新请求入队：
+ *  - 期间 krp_ret/paras_ret 不再生成 task_work，避免刚取消完又冒出新引用；
+ *  - QM_dispatch_ioctl 也直接返回 -ENODEV，让已在执行的长请求尽快结束；
+ *  - 若本次 rmmod 因正在执行的请求而失败，2 秒后自动恢复，模块仍可用。
+ */
+static bool qm_tw_is_blocked(void)
+{
+	unsigned long until = READ_ONCE(g_tw_block_until);
+
+	return until && time_before(jiffies, until);
+}
+
+bool QM_tw_blocked(void)
+{
+	return qm_tw_is_blocked();
+}
+
+/* task_work_add/cancel 在 GKI 上不导出，初始化阶段解析一次，回调里只调指针。 */
+void QM_tw_init(void)
 {
 	if (!qm_task_work_add_ptr)
 		qm_task_work_add_ptr = (qm_task_work_add_t)
 			QM_resolve_sym("task_work_add");
+	if (!qm_task_work_cancel_ptr) {
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0))
+		qm_task_work_cancel_ptr = (qm_task_work_cancel_t)
+			QM_resolve_sym("task_work_cancel_func");
+#else
+		qm_task_work_cancel_ptr = (qm_task_work_cancel_t)
+			QM_resolve_sym("task_work_cancel");
+#endif
+	}
+	if (!qm_task_work_add_ptr)
+		pr_warn(PFX "task_work_add 未解析到, kretprobe 兜底不可用\n");
+	if (!qm_task_work_cancel_ptr)
+		pr_warn(PFX "task_work_cancel 未解析到, 卸载时无法取消挂起请求\n");
 }
 
-static int qm_task_work_add(struct task_struct *task, struct callback_head *work)
+static void qm_tw_run(struct callback_head *cb)
 {
-	if (!qm_task_work_add_ptr)
+	struct qm_tw *tw = container_of(cb, struct qm_tw, cb);
+	unsigned long flags;
+
+	tw->run(tw);
+	spin_lock_irqsave(&g_tw_lock, flags);
+	list_del(&tw->node);
+	spin_unlock_irqrestore(&g_tw_lock, flags);
+	put_task_struct(tw->task);
+	kfree(tw);
+	/* 必须是本模块最后一条可能执行的指令，之后内核才允许真正卸载 */
+	module_put(THIS_MODULE);
+}
+
+int QM_tw_submit(struct qm_tw *tw, void (*run)(struct qm_tw *))
+{
+	unsigned long flags;
+	int ret;
+
+	if (!qm_task_work_add_ptr || !run)
 		return -ENOENT;
+	if (qm_tw_is_blocked())
+		return -EBUSY;
+	tw->run = run;
+	tw->task = current;
+	get_task_struct(tw->task);
+	init_task_work(&tw->cb, qm_tw_run);
+	if (!try_module_get(THIS_MODULE)) {
+		put_task_struct(tw->task);
+		return -ENOENT;
+	}
+	spin_lock_irqsave(&g_tw_lock, flags);
+	if (qm_tw_is_blocked()) {
+		spin_unlock_irqrestore(&g_tw_lock, flags);
+		put_task_struct(tw->task);
+		module_put(THIS_MODULE);
+		return -EBUSY;
+	}
+	list_add_tail(&tw->node, &g_tw_list);
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 8, 0))
-	return qm_task_work_add_ptr(task, work, TWA_RESUME);
+	ret = qm_task_work_add_ptr(current, &tw->cb, TWA_RESUME);
 #else
-	return qm_task_work_add_ptr(task, work, false);
+	ret = qm_task_work_add_ptr(current, &tw->cb, false);
 #endif
+	if (ret) {
+		list_del(&tw->node);
+		spin_unlock_irqrestore(&g_tw_lock, flags);
+		put_task_struct(tw->task);
+		module_put(THIS_MODULE);
+		return ret;
+	}
+	spin_unlock_irqrestore(&g_tw_lock, flags);
+	return 0;
+}
+
+/*
+ * 可从 kprobe 上下文调用：不睡眠。
+ * 取消尚未执行的 task_work 并立即释放它们持有的模块引用；
+ * 已经跑起来的回调只能等它自然结束，由调用方稍后重试卸载。
+ */
+void QM_tw_quiesce_for_rmmod(void)
+{
+	unsigned long flags;
+	LIST_HEAD(dead);
+
+	spin_lock_irqsave(&g_tw_lock, flags);
+	WRITE_ONCE(g_tw_block_until,
+		   jiffies + msecs_to_jiffies(QM_TW_BLOCK_MS));
+	if (qm_task_work_cancel_ptr) {
+		while (!list_empty(&g_tw_list)) {
+			struct qm_tw *tw, *found = NULL;
+			struct callback_head *cb;
+
+			list_for_each_entry(tw, &g_tw_list, node) {
+				cb = qm_task_work_cancel_ptr(tw->task, qm_tw_run);
+				if (cb) {
+					found = container_of(cb, struct qm_tw, cb);
+					list_move(&found->node, &dead);
+					break;
+				}
+			}
+			if (!found)
+				break;
+		}
+	}
+	spin_unlock_irqrestore(&g_tw_lock, flags);
+	while (!list_empty(&dead)) {
+		struct qm_tw *tw = list_first_entry(&dead, struct qm_tw, node);
+
+		list_del_init(&tw->node);
+		put_task_struct(tw->task);
+		kfree(tw);
+		module_put(THIS_MODULE);
+	}
 }
 
 static int (*g_raw_printk)(const char *fmt, ...);
@@ -325,15 +458,15 @@ static long chan_dispatch(const struct pt_regs *regs)
  * 的 current/mm 上下文，可以安全地走 chan_dispatch。
  */
 struct qm_hook_tw {
-	struct callback_head cb;
+	struct qm_tw tw;
 	struct pt_regs *ur;
 	unsigned long fd;
 	unsigned long arg;
 };
 
-static void qm_hook_tw_fn(struct callback_head *cb)
+static void qm_hook_tw_run(struct qm_tw *twt)
 {
-	struct qm_hook_tw *tw = container_of(cb, struct qm_hook_tw, cb);
+	struct qm_hook_tw *tw = container_of(twt, struct qm_hook_tw, tw);
 	struct pt_regs saved;
 
 	memset(&saved, 0, sizeof(saved));
@@ -341,8 +474,6 @@ static void qm_hook_tw_fn(struct callback_head *cb)
 	saved.regs[1] = tw->arg;
 	if (tw->ur)
 		tw->ur->regs[0] = (unsigned long)chan_dispatch(&saved);
-	module_put(THIS_MODULE);
-	kfree(tw);
 }
 
 int QM_hook_prctl_c(const struct pt_regs *regs, long *out)
@@ -460,8 +591,13 @@ static int inline_patch_code(unsigned long addr, const void *buf, size_t len)
 
 /*
  * 这四个入口指令会被原样复制到 QM_hook_tramp 重放。
- * 任何 PC 相对、分支、BTI/PAC 指令在换地址后语义都会变；宁可回退到
- * kretprobe，也不能带着错误的跳板去执行。
+ * PC 相对/分支指令换地址后语义会变，必须拒绝。
+ * HINT 空间里的 PAC/NOP 与 SCS 压栈指令都不依赖 PC，可以安全地在跳板
+ * 里重放；6.1 GKI 的 syscall wrapper 恰好以 SCS 压栈 + paciasp 开头，
+ * 旧实现把 paciasp 也一并拒绝，导致所有带内核 PAC 的机器都退化到
+ * kretprobe，既慢又让请求持有的模块引用阻塞卸载。
+ * 只有 BTI_KERNEL 开启时，函数入口的 bti 指令是间接调用者要求必须
+ * 保留的，继续回退。
  */
 static bool inline_insn_needs_reloc(u32 insn)
 {
@@ -481,8 +617,14 @@ static bool inline_insn_needs_reloc(u32 insn)
 		return true;
 	if ((insn & 0xfe000000u) == 0xd6000000u)   /* BR/BLR/RET/BRAA... */
 		return true;
-	if ((insn & 0xfffff000u) == 0xd5032000u)   /* HINT/BTI/PAC */
-		return true;
+	if ((insn & 0xfffff000u) == 0xd5032000u) {  /* HINT 空间 */
+#if defined(CONFIG_ARM64_BTI_KERNEL)
+		/* 入口 bti c/j/jc：被间接调用时必须留在原地址 */
+		if ((insn & 0xfffffc1fu) == 0xd503241fu)
+			return true;
+#endif
+		return false;
+	}
 	return false;
 }
 
@@ -669,16 +811,8 @@ static int krp_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 	tw->ur = ur;
 	tw->fd = (unsigned long)ur->regs[0];
 	tw->arg = (unsigned long)ur->regs[1];
-	init_task_work(&tw->cb, qm_hook_tw_fn);
-	if (!try_module_get(THIS_MODULE)) {
+	if (QM_tw_submit(&tw->tw, qm_hook_tw_run) != 0)
 		kfree(tw);
-		goto out;
-	}
-	if (qm_task_work_add(current, &tw->cb)) {
-		module_put(THIS_MODULE);
-		kfree(tw);
-		goto out;
-	}
 out:
 	qm_hook_exit();
 	return 0;
@@ -727,7 +861,7 @@ int QM_hook_install(void)
 	}
 	QM_hook_stage("hook-enter");
 	strscpy(g_chan_engine, "enter", sizeof(g_chan_engine));
-	qm_task_work_resolve();
+	QM_tw_init();
 	chan_key_build();
 	if (READ_ONCE(g_on)) {
 		QM_hook_stage("hook-already-on");

@@ -16,35 +16,9 @@
 #include "compat.h"
 #include "resolve.h"
 #include "sym.h"
+#include "hookch.h"
 extern bool g_QM_unloading;
 
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 8, 0))
-typedef int (*qm_task_work_add_t)(struct task_struct *,
-				  struct callback_head *,
-				  enum task_work_notify_mode);
-#else
-typedef int (*qm_task_work_add_t)(struct task_struct *,
-				  struct callback_head *, bool);
-#endif
-static qm_task_work_add_t qm_task_work_add_ptr;
-
-static void qm_task_work_resolve(void)
-{
-	if (!qm_task_work_add_ptr)
-		qm_task_work_add_ptr = (qm_task_work_add_t)
-			QM_resolve_sym("task_work_add");
-}
-
-static int qm_task_work_add(struct task_struct *task, struct callback_head *work)
-{
-	if (!qm_task_work_add_ptr)
-		return -ENOENT;
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 8, 0))
-	return qm_task_work_add_ptr(task, work, TWA_RESUME);
-#else
-	return qm_task_work_add_ptr(task, work, false);
-#endif
-}
 struct paras_hdr {
 	u8  m[4];
 	u32 seq;
@@ -202,19 +176,17 @@ static struct pt_regs *paras_uregs(struct pt_regs *regs)
 }
 
 struct qm_paras_tw {
-	struct callback_head cb;
+	struct qm_tw tw;
 	void __user *buf;
 	unsigned long len;
 };
 
-static void qm_paras_tw_fn(struct callback_head *cb)
+static void qm_paras_tw_run(struct qm_tw *twt)
 {
-	struct qm_paras_tw *tw = container_of(cb, struct qm_paras_tw, cb);
+	struct qm_paras_tw *tw = container_of(twt, struct qm_paras_tw, tw);
 
 	if (tw->buf)
 		(void)paras_try(tw->buf, tw->len);
-	module_put(THIS_MODULE);
-	kfree(tw);
 }
 
 static int paras_uring_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
@@ -243,16 +215,8 @@ static int paras_uring_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 		return 0;
 	tw->buf = (void __user *)(uintptr_t)save[0];
 	tw->len = (unsigned long)save[1];
-	init_task_work(&tw->cb, qm_paras_tw_fn);
-	if (!try_module_get(THIS_MODULE)) {
+	if (QM_tw_submit(&tw->tw, qm_paras_tw_run) != 0)
 		kfree(tw);
-		return 0;
-	}
-	if (qm_task_work_add(current, &tw->cb)) {
-		module_put(THIS_MODULE);
-		kfree(tw);
-		return 0;
-	}
 	return 0;
 }
 static struct kretprobe paras_uring_krp = {
@@ -308,7 +272,7 @@ static int paras_reg_uring(void)
 }
 int paras_init(const char *host)
 {
-	qm_task_work_resolve();
+	QM_tw_init();
 	if (!host || !host[0] || !strncmp(host, "off", 3)) {
 		strscpy(g_paras_host, "off", sizeof(g_paras_host));
 		g_paras_host_id = 0;
