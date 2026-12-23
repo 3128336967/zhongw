@@ -159,10 +159,17 @@ def main():
     entries = []
     for path in args.ko:
         vm = read_vermagic(path)
-        kver = kver_from_name(path) or (kernel_short(vm) if vm else None)
-        if not vm or not kver:
+        vm_kver = kernel_short(vm) if vm else None
+        name_kver = kver_from_name(path)
+        if not vm or not vm_kver:
             print('[!] 跳过 %s: 读不到 vermagic' % path, file=sys.stderr)
             continue
+        if name_kver and name_kver != vm_kver:
+            print('[x] %s 文件名版本 %s 与 vermagic 版本 %s 不一致，拒绝打包'
+                  % (path, name_kver, vm_kver), file=sys.stderr)
+            return 1
+        # 选择器按 vermagic 的 %d.%d.%d 精确匹配；文件名只作展示。
+        kver = vm_kver
         plain = open(path, 'rb').read()
         # 先 gzip 再加密：ko 里大量符号表/模板可压到 1/3 左右，
         # 设备侧解压后直接 init_module，加载行为与未压缩完全一致

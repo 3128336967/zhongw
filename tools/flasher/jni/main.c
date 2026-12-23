@@ -20,7 +20,6 @@
 #include "auth_sdk.h"
 #include "auth_payload_c.h"
 
-#define CFG_PATH       "/data/local/tmp/QM.cfg"
 #define MOD_NAME       "QM"
 
 #define QM_RT_FD_BASE       0x5A0u
@@ -348,11 +347,26 @@ static void choose_comm(struct cfg *c)
 		c->paras = v;
 }
 
+/*
+ * 配置路径由启动器通过 QM_CFG_PATH 传入应用私有 code_cache 目录；
+ * 未传入时不读写配置，避免落到公共临时目录。
+ */
+static const char *cfg_path(void)
+{
+	const char *path = getenv("QM_CFG_PATH");
+
+	return (path && path[0]) ? path : NULL;
+}
+
 static void load_cfg(struct cfg *c)
 {
-	FILE *f = fopen(CFG_PATH, "r");
+	const char *path = cfg_path();
+	FILE *f;
 	char line[256];
 
+	if (!path)
+		return;
+	f = fopen(path, "r");
 	if (!f)
 		return;
 	while (fgets(line, (int)sizeof(line), f)) {
@@ -385,10 +399,15 @@ static void load_cfg(struct cfg *c)
 
 static void save_cfg(const struct cfg *c)
 {
-	FILE *f = fopen(CFG_PATH, "w");
+	const char *path = cfg_path();
+	FILE *f;
+
+	if (!path)
+		return;
+	f = fopen(path, "w");
 
 	if (!f) {
-		k_err("写 %s 失败: %s", CFG_PATH, strerror(errno));
+		k_err("写 %s 失败: %s", path, strerror(errno));
 		return;
 	}
 	fprintf(f, "hide_driver=%d\n",   c->hide_driver);
@@ -471,19 +490,29 @@ static int probe_hook_channel(void)
 	return r == (long)QM_CHAN_PROBE_OK || r == (long)QM_HOOK_PROBE_OLD;
 }
 
+static int module_present(void);
+
 /*
  * 启动器刷入前快速检查：
  *   0 = 驱动通道可用且协议版本匹配（重启后被开机脚本加载，可直接用）
- *   2 = 通道可用但驱动不支持新协议（旧驱动，需要更新）
- *   1 = 没有可用通道
+ *   2 = 已加载但通道不可用 / 不支持新协议（旧驱动或 transport=2）
+ *   1 = 确认没有已加载的驱动
  */
 static int check_driver_state(void)
 {
 	struct qm_rt_hdr h;
 	long r;
 
-	if (!probe_hook_channel())
+	if (!probe_hook_channel()) {
+		/*
+		 * 隐藏模块（尤其 transport=2 没有 ioctl 通道时）不存在可见
+		 * /proc/modules 条目；此时如果误判成“没装”，后面会再加载一份
+		 * 同名模块，重复 hook 会直接重启。让探活兜底在这里也生效。
+		 */
+		if (module_present())
+			return 2;
 		return 1;
+	}
 	memset(&h, 0, sizeof(h));
 	r = (long)ioctl((int)(QM_RT_FD_BASE + (QM_OP_CHAN_INFO & 0xFFu)),
 			(unsigned long)&h, 0UL);
@@ -521,6 +550,18 @@ static void probe_hidden_module(void)
 #endif
 }
 
+static int wait_module_loaded(int timeout_ms)
+{
+	int loops = (timeout_ms + 9) / 10;
+
+	while (loops-- > 0) {
+		if (module_loaded())
+			return 1;
+		usleep(10000);
+	}
+	return 0;
+}
+
 static int unload_module(int *errp)
 {
 #ifdef SYS_delete_module
@@ -554,9 +595,9 @@ static int module_present(void)
 		return 1;
 	if (probe_hook_channel())
 		return 1;
-	for (i = 0; i < 2; i++) {
+	for (i = 0; i < 3; i++) {
 		probe_hidden_module();
-		if (module_loaded())
+		if (wait_module_loaded(120))
 			return 1;
 	}
 	return 0;
@@ -608,15 +649,35 @@ int main(int argc, char **argv)
 
 	cfg_defaults(&c);
 
-	int have_cfg = (access(CFG_PATH, R_OK) == 0);
+	const char *cfgPath = cfg_path();
+	int have_cfg = (cfgPath && access(cfgPath, R_OK) == 0);
 	struct cfg old;
-	int use_vivo = brand_is_vivo() && vivo_payload_exact();
+	int auto_vivo = brand_is_vivo() && vivo_payload_exact();
+	int use_vivo = auto_vivo;
 
 	if (have_cfg) {
 		cfg_defaults(&old);
 		load_cfg(&old);
-		if (old.use_vivo >= 0)
-			use_vivo = old.use_vivo;
+		if (old.use_vivo >= 0) {
+			const char *old_family = old.use_vivo ? "vivo" : "";
+
+			/*
+			 * 旧 QM.cfg 可能来自旧刷入器的默认项。只要该家族在
+			 * 当前内核补丁号上有精确模块才沿用；否则自动纠正，
+			 * 防止旧配置继续把 6.1.155 通用模块塞进 6.1.145。
+			 */
+			if (QM_payload_has_exact(old_family)) {
+				if (old.use_vivo != auto_vivo)
+					k_warn("旧配置驱动家族(%s)与自动选择(%s)不同, 沿用旧配置",
+					       old.use_vivo ? "VIVO/iQOO" : "通用",
+					       auto_vivo ? "VIVO/iQOO" : "通用");
+				use_vivo = old.use_vivo;
+			} else {
+				k_warn("旧配置驱动家族(%s)在当前内核没有精确模块, 已改用自动选择(%s)",
+				       old.use_vivo ? "VIVO/iQOO" : "通用",
+				       auto_vivo ? "VIVO/iQOO" : "通用");
+			}
+		}
 	}
 
 	/*
@@ -625,7 +686,7 @@ int main(int argc, char **argv)
 	 * 6.1.145 上选中 6.1.155 通用模块，而不是 vivo 专用模块。
 	 */
 	if (load_driver_image(use_vivo, &image, &image_len) != 0) {
-		k_err("内嵌载荷没解出来");
+		k_err("当前内核没有精确匹配的驱动载荷, 已拒绝跨版本加载");
 		return 1;
 	}
 	k_info("目标: 内嵌驱动（内存加载，%zu 字节，不落盘）", image_len);
@@ -661,10 +722,17 @@ int main(int argc, char **argv)
 		if (read_line(line, sizeof(line)) == 0 && line[0])
 			want_vivo = atoi(line) == 1;
 		if (want_vivo != use_vivo) {
-			if (load_driver_image(want_vivo, &image, &image_len) == 0)
+			const char *want_family = want_vivo ? "vivo" : "";
+
+			if (!QM_payload_has_exact(want_family)) {
+				k_warn("当前内核没有精确匹配的 %s 模块, 保留当前选择",
+				       want_vivo ? "VIVO/iQOO" : "通用");
+			} else if (load_driver_image(want_vivo, &image, &image_len) == 0) {
 				use_vivo = want_vivo;
-			else
+			} else {
+				QM_payload_set_family(use_vivo ? "vivo" : "");
 				k_warn("专用驱动切换失败, 保留当前驱动");
+			}
 		}
 		c.use_vivo = use_vivo;
 		k_dim(use_vivo ? "将刷入 VIVO/iQOO 专用驱动" : "将刷入通用驱动");

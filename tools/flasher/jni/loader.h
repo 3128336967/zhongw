@@ -4,6 +4,7 @@
 #include <stddef.h>
 
 int QM_payload_get_image(unsigned char **buf, size_t *len);
+int QM_payload_has_exact(const char *family);
 
 #define WPE_OK          0
 #define WPE_NO_PAYLOAD  (-1)

@@ -1207,6 +1207,18 @@ jobs:
           done
           echo "[OK] $n 条载荷全部在内存中解成 ELF"
 
+          # 安全回归：不存在的补丁号必须被拒绝；不能偷偷回退到同
+          # major.minor 的其它版本再改写 vermagic（会直接把内核刷重启）。
+          for BAD in "6.1.999-android14-11-test " "6.1.145-android14-11-test "; do
+            read -r KVER FAM <<< "$BAD"
+            if QM_KVER_FORCE="$KVER" /tmp/wt "$FAM" >/tmp/wt-bad.log 2>&1; then
+              echo "::error::错误版本/家族被接受: kernel=$KVER family='$FAM'"
+              cat /tmp/wt-bad.log
+              exit 1
+            fi
+          done
+          echo "[OK] 跨版本与错误家族拒绝测试通过"
+
       - name: Upload flasher
         uses: actions/upload-artifact@v4
         with:

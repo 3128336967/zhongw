@@ -34,6 +34,8 @@
 #define QM_CHAN_FD        0x5745u
 #define QM_RT_FD_BASE     0x5A0u
 #define QM_RT_FD_PROBE    (QM_RT_FD_BASE + 0xFFu)
+/* 自检使用的隐藏文件示例，放在启动器应用私有 code_cache 目录。 */
+#define QM_TEST_HIDE_FILE "data/data/%s/code_cache/QM_test.ko"
 
 struct QM_rt_hdr { uint32_t pid, pad; uint64_t a, b, c; };
 #define QM_HOOK_PROBE_OP  0xFFFFFFFFu
@@ -91,7 +93,7 @@ enum {
 
 enum { MODE_FAST = 0, MODE_SAFE = 1 };
 
-#define CLONEBP_MAX_POINTS 32
+#define CLONEBP_MAX_POINTS 16
 #define CLONEBP_RECORD_MAX 256
 #define CLONEBP_MAX_PAGES  64
 #define CLONEBP_PATCH_MAX  16
@@ -952,7 +954,7 @@ static int selftest(const char *pidstr)
 
     r = cmd_read("0x0", "8");             print_ret("read-mem 0x0", r);
 
-    r = cmd_hide_file("/data/local/tmp/QM.ko"); print_ret("hide-file", r);
+    r = cmd_hide_file(QM_TEST_HIDE_FILE); print_ret("hide-file", r);
     r = nl_call(OP_UNHIDE_ALL, 0);        print_ret("unhide-all", r);
 
     r = nl_call(OP_KGSL_HOOK, 0);         print_ret("kgsl-hook", r);

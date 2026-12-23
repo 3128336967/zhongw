@@ -144,15 +144,6 @@ static int major_minor(const char *in, char *out, size_t cap)
 	return 0;
 }
 
-static int same_major_minor(const char *a, const char *b)
-{
-	char ma[8], mb[8];
-
-	return major_minor(a, ma, sizeof(ma)) == 0 &&
-	       major_minor(b, mb, sizeof(mb)) == 0 &&
-	       !strcmp(ma, mb);
-}
-
 static long patch_level(const char *in)
 {
 	long v = 0;
@@ -206,6 +197,42 @@ static int ver3(const char *in, long *maj, long *min, long *pat)
 	*min = v[1];
 	*pat = v[2];
 	return 0;
+}
+
+/*
+ * 只把“主.次.补丁”三段都相同的模块当作精确匹配。
+ *
+ * GKI 模块的 vermagic 还带有厂商后缀（-android14-...），所以不能拿完整
+ * uname 字符串比较；但也不能像旧代码那样只比 major.minor 后拿最高补丁
+ * 版本，再把 vermagic 改成当前内核 —— 那会让 6.1.155 的模块进 6.1.145
+ * 内核，实际可能直接重启。
+ */
+static int same_version_core(const char *a, const char *b)
+{
+	long am = -1, ai = -1, ap = -1;
+	long bm = -1, bi = -1, bp = -1;
+
+	return ver3(a, &am, &ai, &ap) == 0 &&
+	       ver3(b, &bm, &bi, &bp) == 0 &&
+	       am == bm && ai == bi && ap == bp;
+}
+
+static const struct QM_payload *pick_exact_payload(const char *release,
+						   const char *family)
+{
+	int i;
+
+	for (i = 0; i < QM_payload_cnt; i++) {
+		const struct QM_payload *p = &QM_payloads[i];
+
+		if (!p->kver)
+			continue;
+		if (strcmp(p->family ? p->family : "", family ? family : ""))
+			continue;
+		if (same_version_core(p->kver, release))
+			return p;
+	}
+	return NULL;
 }
 
 static const struct QM_payload *pick_payload(const char *release, const char *family)
@@ -463,38 +490,22 @@ static int payload_read_image(const struct QM_payload **hit_out,
 	if (current_release(release, sizeof(release)) != 0)
 		return WPE_NO_MATCH;
 
-	hit = pick_payload(release, QM_payload_family);
-	if (hit && !same_major_minor(hit->kver, release)) {
-		/*
-		 * pick_payload 的最后一级会接受“同主版本、不同次版本”的包。
-		 * 若请求的 family 只匹配到这种包，而另一个 family 有同 major.minor
-		 * 的包，优先用后者，避免 vivo 专用 5.10 被当成 5.4 的载荷。
-		 */
-		const char *alt = (QM_payload_family && QM_payload_family[0]) ? "" : "vivo";
-		const struct QM_payload *alt_hit = pick_payload(release, alt);
+	/*
+	 * 默认只接受与当前内核补丁号精确相同的模块。旧的跨版本回退会把
+	 * 6.1.155 通用模块加载到 6.1.145 的 vivo 内核上（vermagic 可以被
+	 * fix_vermagic 改写，内核版本校验于是被绕过），这是“刷入直接重启”
+	 * 的高风险路径。只有显式设置 QM_ALLOW_CROSS_VERSION=1 才允许回退。
+	 */
+	const char *allow = getenv("QM_ALLOW_CROSS_VERSION");
+	int allow_cross = allow && allow[0] == '1';
 
-		if (alt_hit && same_major_minor(alt_hit->kver, release)) {
-			printf("\033[33m[!] %s 载荷只匹配到不同 minor, 改用 %s 载荷\033[0m\n",
-			       (QM_payload_family && QM_payload_family[0]) ? QM_payload_family : "通用",
-			       alt[0] ? "VIVO/iQOO 专用" : "通用");
-			hit = alt_hit;
-		}
-	}
+	hit = pick_exact_payload(release, QM_payload_family);
+	if (!hit && allow_cross)
+		hit = pick_payload(release, QM_payload_family);
+
 	if (!hit) {
-		const char *alt = (QM_payload_family && QM_payload_family[0]) ? "" : "vivo";
-
-		hit = pick_payload(release, alt);
-		if (hit)
-			printf("\033[33m[!] 没有匹配的 %s 载荷, 回退到 %s 载荷\033[0m\n",
-			       (QM_payload_family && QM_payload_family[0]) ? QM_payload_family : "通用",
-			       alt[0] ? "VIVO/iQOO 专用" : "通用");
-	}
-	if (!hit) {
-		char want[32];
-
-		if (major_minor(release, want, sizeof(want)) != 0)
-			snprintf(want, sizeof(want), "?");
-		printf("\033[31m[+] 没有 %s 的载荷 (family=%s), 可用: ", want,
+		printf("\033[31m[+] 没有与 %s 精确匹配的载荷 (family=%s), 已拒绝加载。可用: ",
+		       release,
 		       (QM_payload_family && QM_payload_family[0]) ? QM_payload_family : "通用");
 		for (i = 0; i < QM_payload_cnt; i++)
 			printf("%s(%s) ", QM_payloads[i].kver,
@@ -502,6 +513,11 @@ static int payload_read_image(const struct QM_payload **hit_out,
 				       ? QM_payloads[i].family : "通用");
 		printf("\033[0m\n");
 		return WPE_NO_MATCH;
+	}
+	if (!same_version_core(hit->kver, release)) {
+		printf("\033[31m[+] 警告: 将加载与当前内核版本不匹配的模块 %s; "
+		       "已设置 QM_ALLOW_CROSS_VERSION=1，若重启请移除该环境变量\033[0m\n",
+		       hit->kver);
 	}
 
 	plain = b64_decode(hit->b64, strlen(hit->b64), &plainlen);
@@ -602,6 +618,15 @@ static int payload_read_image(const struct QM_payload **hit_out,
 	*buf_out = plain;
 	*len_out = plainlen;
 	return WPE_OK;
+}
+
+int QM_payload_has_exact(const char *family)
+{
+	char release[128];
+
+	if (current_release(release, sizeof(release)) != 0)
+		return 0;
+	return pick_exact_payload(release, family) != NULL;
 }
 
 int QM_payload_get_image(unsigned char **buf, size_t *len)

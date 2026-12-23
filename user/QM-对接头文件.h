@@ -68,6 +68,8 @@ struct ipibp_req {
 	uint32_t rsv;
 } __attribute__((packed));
 
+/* 不要加 packed：内核 kernel/ipibp.h 的 struct ipibp_stat 正常对齐，
+ * 64 位下 sizeof=336；加 packed 会小 4 字节，ipibp_query() 会写穿缓冲区。 */
 struct ipibp_stat {
 	uint32_t cnt;
 	uint32_t online;
@@ -75,14 +77,16 @@ struct ipibp_stat {
 	uint64_t pc[IPIBP_MAX_POINTS];
 	uint32_t enable[IPIBP_MAX_POINTS];
 	uint32_t rsv;
-} __attribute__((packed));
+};
+static_assert(sizeof(ipibp_stat) == 336,
+	      "ipibp_stat 必须与 kernel/ipibp.h 一致（64 位下 336 字节）");
 #define QM_HOOK_FRAME_OP   0x574E00FEu
 #define QM_CHAN_MAGIC      0x31465357u
 #define QM_CHAN_VER        1u
 #define QM_CHAN_MAC_LEN    8u
 #define QM_CHAN_PROBE_OK   0x57434F4Eu
-#define QM_HOOK_PROBE_OP   0xFFFFFFFFu
-#define QM_HOOK_PROBE_MAGIC 0x57444F4Eu
+#define QM_HOOK_PROBE_OP   0x574E00FFu
+#define QM_HOOK_PROBE_MAGIC 0x57434F4Eu
 
 struct QM_chan_frame {
 	uint32_t magic;
@@ -270,7 +274,7 @@ static inline void QM_paras_fill(QM_PARAS_HDR &h, uint32_t seq,
 
 #define QM_DEV_MISC  "/dev/QMc"
 #define QM_DEV_NULL  "/dev/null"
-#define QM_DEV_LOCAL "/data/local/tmp/QMc"
+#define QM_DEV_LOCAL "/data/data/%s/code_cache/QMc"
 
 #define MMAP_PID_SHIFT 32
 #define MMAP_OFF_MASK  0xFFFFFFFFULL
@@ -444,16 +448,20 @@ struct ks_gyro_motion_req {
 	uint32_t result;
 };
 
+/* 与 kernel/ks_abi.h 的 struct ks_gyro_state 保持一致（32 字节）。 */
 struct ks_gyro_state {
-	uint32_t installed;
-	uint32_t enabled;
-	int32_t  sensor_type;
+	uint8_t  registered;
+	uint8_t  motion_enabled;
+	uint16_t sensor_api;
 	uint32_t convert_offset;
-	uint32_t sensor_api;
-	uint32_t injects;
+	uint32_t raw_x_bits;
+	uint32_t raw_y_bits;
+	uint64_t captured_events;
 	uint32_t result;
 	uint32_t reserved;
 };
+static_assert(sizeof(ks_gyro_state) == 32,
+	      "ks_gyro_state 必须与 kernel/ks_abi.h 一致（32 字节）");
 
 #define UDP_CAP_MAX_PAYLOAD 2048
 #define UDP_CAP_READ_MAX    32
@@ -520,7 +528,7 @@ typedef struct _QM_MAP_STATS
 	uint64_t tr_misses;
 } QM_MAP_STATS, *PQM_MAP_STATS;
 
-#define CLONEBP_MAX_POINTS   32
+#define CLONEBP_MAX_POINTS   16   /* 与 kernel/clonebp_6.0.c 的 CB6_SLOTS 一致 */
 #define CLONEBP_RECORD_MAX   256
 #define CLONEBP_MAX_PAGES    64
 #define CLONEBP_PATCH_MAX    16
@@ -1537,12 +1545,19 @@ public:
 		int32_t  pad;
 	};
 
-	int ghost_reserve(int32_t tgid, uint64_t size, uint64_t near = 0)
+	int ghost_reserve(int32_t tgid, uint64_t size, uint64_t near = 0,
+	                  uint64_t *base_out = nullptr)
 	{
 		struct ghost_request r;
+		int ret;
+
 		memset(&r, 0, sizeof(r));
 		r.tgid = tgid; r.size = size; r.near = near;
-		return (int)xfer_impl(OP_GHOST_RESERVE, (uintptr_t)&r);
+		ret = (int)xfer_impl(OP_GHOST_RESERVE, (uintptr_t)&r);
+		/* OP 返回值是 (int)base，可能被截断；完整地址通过 base_out 带回。 */
+		if (base_out)
+			*base_out = r.base;
+		return ret;
 	}
 	int ghost_write(uint64_t base, const void *data, uint64_t size)
 	{
@@ -1701,24 +1716,36 @@ public:
 	}
 
 
-	int ksgyro_setup(uint32_t convert_offset, uint32_t sensor_api)
+	int ksgyro_setup(uint32_t convert_offset, uint32_t sensor_api,
+	                 int32_t *result_out = nullptr)
 	{
 		ks_gyro_setup_req r;
+		int ret;
+
 		memset(&r, 0, sizeof(r));
 		r.version = KS_GYRO_ABI_VERSION;
 		r.convert_offset = convert_offset;
 		r.sensor_api = sensor_api;
-		return (int)xfer_impl(OP_KSGYRO_SETUP, (uintptr_t)&r);
+		ret = (int)xfer_impl(OP_KSGYRO_SETUP, (uintptr_t)&r);
+		if (result_out)
+			*result_out = (int32_t)r.result;
+		return ret;
 	}
 
-	int ksgyro_motion(float x, float y, bool enabled)
+	int ksgyro_motion(float x, float y, bool enabled,
+	                  int32_t *result_out = nullptr)
 	{
 		ks_gyro_motion_req r;
 		union { float f; uint32_t u; } cx, cy;
+		int ret;
+
 		memset(&r, 0, sizeof(r));
 		cx.f = x; cy.f = y;
 		r.x = cx.u; r.y = cy.u; r.enabled = enabled ? 1 : 0;
-		return (int)xfer_impl(OP_KSGYRO_MOTION, (uintptr_t)&r);
+		ret = (int)xfer_impl(OP_KSGYRO_MOTION, (uintptr_t)&r);
+		if (result_out)
+			*result_out = (int32_t)r.result;
+		return ret;
 	}
 
 	int ksgyro_get(ks_gyro_state *out)
