@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 struct QM_payload {
-	const char   *family;	/* "" 通用 / "vivo" vivo-iQOO 专用 */
+	const char   *family;	/* "" 通用 / "vivo" 旧 vivo 专用 / "vivo-<soc>" 指定平台 */
 	const char   *kver;
 	const char   *vermagic;
 	unsigned int  size;	/* 压缩后(加密前)长度 */

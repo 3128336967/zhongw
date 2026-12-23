@@ -10,7 +10,6 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/types.h>
-#include <sys/utsname.h>
 #include <sys/syscall.h>
 #include <sys/ioctl.h>
 #include <fcntl.h>
@@ -229,27 +228,14 @@ static int brand_is_vivo(void)
 	return hit;
 }
 
-/* 只有当前内核版本在 payload 中确有同版本的 vivo 专用模块时才自动选 vivo */
+/*
+ * 只有当前内核版本/SoC 在 payload 中确有可匹配的 vivo 专用模块时才自动
+ * 选 vivo。6.1.145 同时有 MT6878 的 vivo-mt6878 和 SM8650 的通用 GKI
+ * 模块时，骁龙设备会走通用家族，避免再次把 MT6878 模块刷进 GKI 内核。
+ */
 static int vivo_payload_exact(void)
 {
-	struct utsname u;
-	int maj, min, pat, i;
-
-	if (uname(&u) != 0)
-		return 0;
-	if (sscanf(u.release, "%d.%d.%d", &maj, &min, &pat) != 3)
-		return 0;
-	for (i = 0; i < QM_payload_cnt; i++) {
-		const struct QM_payload *p = &QM_payloads[i];
-		int pmaj, pmin, ppat;
-
-		if (!p->family || strcmp(p->family, "vivo"))
-			continue;
-		if (sscanf(p->kver, "%d.%d.%d", &pmaj, &pmin, &ppat) == 3 &&
-		    pmaj == maj && pmin == min && ppat == pat)
-			return 1;
-	}
-	return 0;
+	return QM_payload_has_exact("vivo");
 }
 
 static void cfg_defaults(struct cfg *c)

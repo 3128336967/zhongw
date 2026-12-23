@@ -217,21 +217,144 @@ static int same_version_core(const char *a, const char *b)
 	       am == bm && ai == bi && ap == bp;
 }
 
+static int ascii_lower(int c)
+{
+	if (c >= 'A' && c <= 'Z')
+		return c - 'A' + 'a';
+	return c;
+}
+
+static void copy_lower(char *dst, size_t cap, const char *src)
+{
+	size_t i = 0;
+
+	if (!cap)
+		return;
+	for (; src && src[i] && i + 1 < cap; i++)
+		dst[i] = (char)ascii_lower((unsigned char)src[i]);
+	dst[i] = 0;
+}
+
+/*
+ * 同一 family+kver 可能有多块不同 SoC 的模块，例如 6.1.145 既有
+ * MT6878 的 vivo 专用包，也有 SM8650 的通用 GKI 包。家族后缀
+ * vivo-<soc> 只有在运行 SoC 匹配时才允许被基础家族 vivo 选中。
+ * QM_SOC_FORCE 仅用于主机 CI 自检，设备上不设置。
+ */
+static const char *runtime_soc(void)
+{
+	static char soc[32];
+	static int done;
+	const char *force;
+	FILE *f;
+	char buf[256];
+
+	if (done)
+		return soc;
+	done = 1;
+
+	force = getenv("QM_SOC_FORCE");
+	if (force && force[0]) {
+		copy_lower(soc, sizeof(soc), force);
+		return soc;
+	}
+
+	/* 骁龙 8 Gen 3 (SM8650 / pineapple) 的 soc_id 是 557 */
+	f = fopen("/sys/devices/soc0/soc_id", "r");
+	if (f) {
+		if (fgets(buf, sizeof(buf), f) && atoi(buf) == 557)
+			snprintf(soc, sizeof(soc), "sm8650");
+		fclose(f);
+		if (soc[0])
+			return soc;
+	}
+
+	f = popen("getprop ro.board.platform 2>/dev/null", "r");
+	if (f) {
+		if (fgets(buf, sizeof(buf), f)) {
+			char platform[64];
+
+			copy_lower(platform, sizeof(platform), buf);
+			if (strstr(platform, "mt6878"))
+				snprintf(soc, sizeof(soc), "mt6878");
+			else if (strstr(platform, "pineapple"))
+				snprintf(soc, sizeof(soc), "sm8650");
+		}
+		pclose(f);
+		if (soc[0])
+			return soc;
+	}
+
+	f = fopen("/proc/cpuinfo", "r");
+	if (f) {
+		while (fgets(buf, sizeof(buf), f)) {
+			char line[256];
+
+			copy_lower(line, sizeof(line), buf);
+			if (strstr(line, "mt6878")) {
+				snprintf(soc, sizeof(soc), "mt6878");
+				break;
+			}
+			if (strstr(line, "sm8650")) {
+				snprintf(soc, sizeof(soc), "sm8650");
+				break;
+			}
+		}
+		fclose(f);
+	}
+	return soc;
+}
+
+static int payload_family_is_specific(const char *family)
+{
+	return family && !strncmp(family, "vivo-", 5) && family[5];
+}
+
+static int payload_family_allowed(const struct QM_payload *p, const char *family)
+{
+	const char *pf = p->family ? p->family : "";
+	const char *req = family ? family : "";
+
+	if (!strcmp(pf, req))
+		return 1;
+	if (!strcmp(req, "vivo") && payload_family_is_specific(pf)) {
+		const char *soc = runtime_soc();
+
+		return soc[0] && !strcmp(pf + 5, soc);
+	}
+	return 0;
+}
+
 static const struct QM_payload *pick_exact_payload(const char *release,
 						   const char *family)
 {
+	const struct QM_payload *legacy = NULL;
+	const char *req = family ? family : "";
+	int has_specific = 0;
 	int i;
 
 	for (i = 0; i < QM_payload_cnt; i++) {
 		const struct QM_payload *p = &QM_payloads[i];
+		const char *pf = p->family ? p->family : "";
 
-		if (!p->kver)
+		if (!p->kver || !same_version_core(p->kver, release))
 			continue;
-		if (strcmp(p->family ? p->family : "", family ? family : ""))
+
+		if (!strcmp(req, "vivo") && payload_family_is_specific(pf)) {
+			has_specific = 1;
+			if (payload_family_allowed(p, req))
+				return p;
 			continue;
-		if (same_version_core(p->kver, release))
-			return p;
+		}
+		if (!strcmp(pf, req)) {
+			if (!strcmp(req, "vivo"))
+				legacy = p;
+			else
+				return p;
+		}
 	}
+	if (!strcmp(req, "vivo") && !has_specific && legacy)
+		return legacy;
 	return NULL;
 }
 
@@ -258,7 +381,7 @@ static const struct QM_payload *pick_payload(const char *release, const char *fa
 		if (!p->kver)
 			continue;
 		/* family 必须一致：vivo 专用包只在 vivo/iQOO 机型上用 */
-		if (strcmp(p->family ? p->family : "", family ? family : ""))
+		if (!payload_family_allowed(p, family))
 			continue;
 		if (!strcmp(p->kver, release)) {
 			exact = p;
@@ -638,7 +761,9 @@ int QM_payload_get_image(unsigned char **buf, size_t *len)
 		return WPE_IO;
 	rc = payload_read_image(&hit, buf, len);
 	if (rc == WPE_OK)
-		printf("\033[36m[+]\033[0m 载荷 \033[32m%s\033[0m → 内存 (%zu 字节)\n",
-		       hit->kver, *len);
+		printf("\033[36m[+]\033[0m 载荷 \033[32m%s\033[0m (%s) → 内存 (%zu 字节)\n",
+		       hit->kver,
+		       (hit->family && hit->family[0]) ? hit->family : "通用",
+		       *len);
 	return rc;
 }

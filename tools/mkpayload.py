@@ -94,12 +94,27 @@ def family_from_path(path):
 
     CI 下载 artifact 时不合并目录，例如:
         dist/QM-vivo-6.1.145/QM-6.1.145.ko
+        dist/QM-vivo-sm8650-6.1.145/QM-6.1.145.ko
     本地手工构建也可直接给文件加 vivo- 前缀:
         vivo-QM-6.1.145.ko
+
+    6.1.145 同时存在 MT6878 专用包和 SM8650 的通用 GKI 内核，
+    按设备 SoC 区分的包会标成 vivo-<soc>。像 vivo-6.1.145 这种
+    后面直接跟版本号的旧目录仍保持家族 vivo，避免把版本号误认成 SoC。
     """
     for part in os.path.normpath(path).replace("\\", "/").split("/"):
         p = part.lower()
-        if p == "vivo" or p.startswith("vivo-") or p.startswith("qm-vivo-"):
+        if p.startswith("qm-"):
+            p = p[3:]
+        if p == "vivo":
+            return "vivo"
+        if p.startswith("vivo-"):
+            # vivo-sm8650-6.1.145 -> vivo-sm8650
+            # vivo-6.1.145        -> vivo（版本号不是平台名）
+            # vivo-QM-6.1.145.ko  -> vivo（本地手工构建文件名）
+            m = re.match(r"([a-z][a-z0-9]*)-", p[5:])
+            if m and m.group(1) != "qm":
+                return "vivo-" + m.group(1)
             return "vivo"
     return ""
 

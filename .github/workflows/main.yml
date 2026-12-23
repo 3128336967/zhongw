@@ -89,7 +89,7 @@ jobs:
             aosp_clang: "halogenOS/android_prebuilts_clang_host_linux-x86_clang-r487747c@XOS-13.0"
             full_emu: "1"
             mode: full
-          - name: vivo-6.1.145
+          - name: vivo-mt6878-6.1.145
             kernel_version: "6.1.145"
             vivo_psid: "139"
             # MT6878 系
@@ -189,6 +189,24 @@ jobs:
               https://github.com/aosp-mirror/kernel_common.git
               https://android.googlesource.com/kernel/common
             ref: android14-6.1
+            zero_versions: "1"
+            config: gki_defconfig
+            cc: "LLVM=-17 LLVM_IAS=1"
+            llvmver: "17"
+            llvm_unprefixed: "0"
+            host_common: "0"
+            no_lto: "0"
+            aosp_clang: "halogenOS/android_prebuilts_clang_host_linux-x86_clang-r487747c@XOS-13.0"
+            full_emu: "1"
+            mode: modpost
+          # AOSP/GKI 6.1.145 (KMI android14-11)；V2403A 定制 GKI 6.1.145
+          # 必须匹配这个通用模块，不能匹配 MT6878 的 vivo-mt6878 专用模块。
+          - name: android14-6.1.145
+            kernel_version: "6.1.145"
+            urls: >-
+              https://github.com/aosp-mirror/kernel_common.git
+              https://android.googlesource.com/kernel/common
+            ref: android14-6.1.145_r00
             zero_versions: "1"
             config: gki_defconfig
             cc: "LLVM=-17 LLVM_IAS=1"
@@ -1209,15 +1227,35 @@ jobs:
 
           # 安全回归：不存在的补丁号必须被拒绝；不能偷偷回退到同
           # major.minor 的其它版本再改写 vermagic（会直接把内核刷重启）。
-          for BAD in "6.1.999-android14-11-test " "6.1.145-android14-11-test "; do
-            read -r KVER FAM <<< "$BAD"
-            if QM_KVER_FORCE="$KVER" /tmp/wt "$FAM" >/tmp/wt-bad.log 2>&1; then
-              echo "::error::错误版本/家族被接受: kernel=$KVER family='$FAM'"
-              cat /tmp/wt-bad.log
-              exit 1
-            fi
-          done
-          echo "[OK] 跨版本与错误家族拒绝测试通过"
+          if QM_KVER_FORCE="6.1.999-android14-11-test" /tmp/wt "" >/tmp/wt-bad.log 2>&1; then
+            echo "::error::错误版本被接受"
+            cat /tmp/wt-bad.log
+            exit 1
+          fi
+
+          # V2403A 是 AOSP/GKI 6.1.145 (android14-11)，必须能选到通用模块。
+          if ! QM_KVER_FORCE="6.1.145-android14-11-test" QM_SOC_FORCE="sm8650" \
+              /tmp/wt "" >/tmp/wt-gki-6145.log 2>&1; then
+            echo "::error::缺少通用 6.1.145 载荷"
+            cat /tmp/wt-gki-6145.log
+            exit 1
+          fi
+
+          # MT6878 的 vivo 6.1.145 专用模块只能在强制 MT6878 时选中；
+          # 强制 SM8650 时必须拒绝，绝不能把 MT6878 模块刷进骁龙 GKI。
+          if ! QM_KVER_FORCE="6.1.145-android14-11-test" QM_SOC_FORCE="mt6878" \
+              /tmp/wt "vivo" >/tmp/wt-vivo-mtk.log 2>&1; then
+            echo "::error::MT6878 6.1.145 专用载荷选择失败"
+            cat /tmp/wt-vivo-mtk.log
+            exit 1
+          fi
+          if QM_KVER_FORCE="6.1.145-android14-11-test" QM_SOC_FORCE="sm8650" \
+              /tmp/wt "vivo" >/tmp/wt-vivo-bad.log 2>&1; then
+            echo "::error::SM8650 错误选用了 MT6878 的 vivo 专用载荷"
+            cat /tmp/wt-vivo-bad.log
+            exit 1
+          fi
+          echo "[OK] 跨版本、通用 6.1.145 与按 SoC 隔离 vivo 模块测试通过"
 
       - name: Upload flasher
         uses: actions/upload-artifact@v4
