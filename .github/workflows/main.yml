@@ -217,6 +217,25 @@ jobs:
             aosp_clang: "halogenOS/android_prebuilts_clang_host_linux-x86_clang-r487747c@XOS-13.0"
             full_emu: "1"
             mode: modpost
+          # 测试机内核 6.1.124-android14-11-gd53339245194-ab13005711
+          # 的精确内核源码提交（android14-6.1-2025-02 初始化，KMI 11）。
+          - name: android14-6.1.124
+            kernel_version: "6.1.124"
+            urls: >-
+              https://github.com/aosp-mirror/kernel_common.git
+              https://android.googlesource.com/kernel/common
+            sha: d533392451941315131f1ecddcea958e11ec6b98
+            ref: ""
+            zero_versions: "1"
+            config: gki_defconfig
+            cc: "LLVM=-17 LLVM_IAS=1"
+            llvmver: "17"
+            llvm_unprefixed: "0"
+            host_common: "0"
+            no_lto: "0"
+            aosp_clang: "halogenOS/android_prebuilts_clang_host_linux-x86_clang-r487747c@XOS-13.0"
+            full_emu: "1"
+            mode: modpost
           - name: android15-6.6
             kernel_version: "6.6.66"
             urls: >-
@@ -1241,6 +1260,14 @@ jobs:
             exit 1
           fi
 
+          # 6.1.124 (KMI 11) 测试机内核也必须能选到通用模块。
+          if ! QM_KVER_FORCE="6.1.124-android14-11-test" /tmp/wt "" \
+              >/tmp/wt-gki-6124.log 2>&1; then
+            echo "::error::缺少通用 6.1.124 载荷"
+            cat /tmp/wt-gki-6124.log
+            exit 1
+          fi
+
           # MT6878 的 vivo 6.1.145 专用模块只能在强制 MT6878 时选中；
           # 强制 SM8650 时必须拒绝，绝不能把 MT6878 模块刷进骁龙 GKI。
           if ! QM_KVER_FORCE="6.1.145-android14-11-test" QM_SOC_FORCE="mt6878" \
@@ -1255,7 +1282,7 @@ jobs:
             cat /tmp/wt-vivo-bad.log
             exit 1
           fi
-          echo "[OK] 跨版本、通用 6.1.145 与按 SoC 隔离 vivo 模块测试通过"
+          echo "[OK] 跨版本、通用 6.1.124/6.1.145 与按 SoC 隔离 vivo 模块测试通过"
 
       - name: Upload flasher
         uses: actions/upload-artifact@v4
