@@ -44,6 +44,7 @@
  * 才拆页表 pin、mm 引用和任务引用。
  */
 #define PT_BATCH_LIMIT	4096u
+#define PT_TRACK_REGS	3
 
 struct QM_pt_slot {
 	struct QM_pt_stat st;
@@ -51,6 +52,10 @@ struct QM_pt_slot {
 	struct QM_pte_pin pin;
 	pteval_t orig;
 	struct task_struct *task;
+	u64 track_va;
+	u64 track_val[PT_TRACK_REGS];
+	u32 track_mask;
+	u8  track_active;
 };
 
 static struct QM_pt_slot g_pt[QM_PT_MAX];
@@ -103,6 +108,11 @@ static int pt_sync_handler(struct kprobe *kp, struct pt_regs *kregs)
 	u64 esr, pc;
 	u32 ec, fsc, n;
 	bool batch_ok = true;
+	u64 track_va = 0;
+	u64 track_val[PT_TRACK_REGS] = {0};
+	u32 track_mask = 0;
+	bool track_active = false;
+	int i;
 
 	(void)kp;
 	pt_get_ctx();
@@ -126,6 +136,13 @@ static int pt_sync_handler(struct kprobe *kp, struct pt_regs *kregs)
 		s->st.hits++;
 		s->st.last_pc = pc;
 		s->st.last_x0 = regs->regs[0];
+		if (s->track_active) {
+			track_active = true;
+			track_va = s->track_va;
+			track_mask = s->track_mask;
+			for (i = 0; i < PT_TRACK_REGS; i++)
+				track_val[i] = s->track_val[i];
+		}
 	}
 	spin_unlock_irqrestore(&g_pt_lock, flags);
 
@@ -149,6 +166,12 @@ static int pt_sync_handler(struct kprobe *kp, struct pt_regs *kregs)
 		for (n = 0; n < PT_BATCH_LIMIT; n++) {
 			if (regs->pc < page_start || regs->pc >= page_end)
 				break;
+			if (track_active && regs->pc == track_va) {
+				for (i = 0; i < PT_TRACK_REGS; i++) {
+					if (track_mask & (1u << i))
+						fp->q[i] = (__uint128_t)track_val[i];
+				}
+			}
 			if (!emulate_inst(regs, fp, 0)) {
 				batch_ok = false;
 				break;
@@ -220,6 +243,37 @@ static void pt_del_locked(struct QM_pt_slot *s)
 	spin_unlock_irqrestore(&g_pt_lock, flags);
 }
 
+int QM_pt_track_set(pid_t tgid, u64 va, u32 active, u32 freg_mask,
+		    const u64 vals[PT_TRACK_REGS])
+{
+	struct QM_pt_slot *s = NULL;
+	unsigned long flags;
+	int i, j;
+
+	if (!vals || (va & 3) || (freg_mask & ~0x7u))
+		return -EINVAL;
+
+	spin_lock_irqsave(&g_pt_lock, flags);
+	for (i = 0; i < QM_PT_MAX; i++) {
+		struct QM_pt_slot *c = &g_pt[i];
+
+		if (!c->st.used || c->st.tgid != tgid)
+			continue;
+		if (va < c->st.va || va - c->st.va >= c->st.len)
+			continue;
+		c->track_va = va;
+		c->track_mask = freg_mask & 0x7u;
+		c->track_active = active ? 1 : 0;
+		for (j = 0; j < PT_TRACK_REGS; j++)
+			c->track_val[j] = vals[j];
+		s = c;
+		break;
+	}
+	spin_unlock_irqrestore(&g_pt_lock, flags);
+
+	return s ? 0 : -ENOENT;
+}
+
 int QM_pt_add(pid_t tgid, u64 va, u64 len, u32 kind)
 {
 #ifndef QM_USE_FULL_EMULATOR
@@ -281,6 +335,10 @@ int QM_pt_add(pid_t tgid, u64 va, u64 len, u32 kind)
 	s->st.hits = 0;
 	s->st.last_pc = 0;
 	s->st.last_x0 = 0;
+	s->track_va = 0;
+	s->track_mask = 0;
+	s->track_active = 0;
+	memset(s->track_val, 0, sizeof(s->track_val));
 	spin_unlock_irqrestore(&g_pt_lock, flags);
 
 	/* 发布槽位后才收紧权限；异常路径看到的一定是完整配置。 */

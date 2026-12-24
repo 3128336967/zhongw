@@ -42,6 +42,8 @@ int  QM_pt_del(pid_t tgid, u64 va);
 void QM_pt_clear(void);
 int  QM_pt_release_tgid(pid_t tgid);   /* 目标退出后回收其全部槽位 */
 int  QM_pt_query(struct QM_pt_stat *out, int max);
+int  QM_pt_track_set(pid_t tgid, u64 va, u32 active, u32 freg_mask,
+		     const u64 vals[3]);
 int  QM_pt_init(void);
 void QM_pt_exit(void);
 

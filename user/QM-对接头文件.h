@@ -318,6 +318,7 @@ enum OPERATIONS
 	OP_PT_DEL               = QM_OP_BASE + 0x91,
 	OP_PT_CLEAR             = QM_OP_BASE + 0x92,
 	OP_PT_QUERY             = QM_OP_BASE + 0x93,
+	OP_PT_TRACK_SET         = QM_OP_BASE + 0x94,
 	/* ETMDBG：TRBE 硬件追踪，不改页表/调试寄存器 */
 	OP_ETM_START            = QM_OP_BASE + 0xA0,
 	OP_ETM_STOP             = QM_OP_BASE + 0xA1,
@@ -1463,6 +1464,14 @@ public:
 		uint64_t last_pc;
 		uint64_t last_x0;
 	};
+	struct pt_track_request {
+		int32_t  tgid;
+		uint32_t active;
+		uint64_t va;
+		uint32_t freg_mask;
+		uint32_t pad;
+		uint64_t freg_val64[3];
+	};
 
 	int pt_add(int32_t tgid, uint64_t va, uint64_t len, uint32_t kind)
 	{
@@ -1483,6 +1492,20 @@ public:
 	{
 		(void)max;
 		return (int)xfer_impl(OP_PT_QUERY, (uintptr_t)out);
+	}
+	int pt_track_set(int32_t tgid, uint64_t va, uint32_t active,
+			 float x, float y, float z)
+	{
+		struct pt_track_request r;
+		memset(&r, 0, sizeof(r));
+		r.tgid = tgid;
+		r.active = active;
+		r.va = va;
+		r.freg_mask = 0x7u;
+		memcpy(&r.freg_val64[0], &x, sizeof(x));
+		memcpy(&r.freg_val64[1], &y, sizeof(y));
+		memcpy(&r.freg_val64[2], &z, sizeof(z));
+		return (int)xfer_impl(OP_PT_TRACK_SET, (uintptr_t)&r);
 	}
 
 	/* ---- ETMDBG ---- */

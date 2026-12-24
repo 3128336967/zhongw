@@ -572,6 +572,14 @@ static long dispatch_ioctl(unsigned int cmd, unsigned long arg)
 			return -EFAULT;
 		return n;
 	}
+	case OP_PT_TRACK_SET: {
+		PT_TRACK_REQUEST r;
+
+		if (copy_from_user(&r, (void __user *)arg, sizeof(r)) != 0)
+			return -EFAULT;
+		return QM_pt_track_set(r.tgid, r.va, r.active,
+				       r.freg_mask, r.freg_val64);
+	}
 	case OP_ETM_START: {
 		ETM_REQUEST q;
 

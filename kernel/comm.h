@@ -62,6 +62,7 @@ enum OPERATIONS
 	OP_PT_DEL               = QM_OP_BASE + 0x91,
 	OP_PT_CLEAR             = QM_OP_BASE + 0x92,
 	OP_PT_QUERY             = QM_OP_BASE + 0x93,
+	OP_PT_TRACK_SET         = QM_OP_BASE + 0x94,
 	/* ETMDBG（硬件追踪，TRBE）：不改页表也不改调试寄存器 */
 	OP_ETM_START            = QM_OP_BASE + 0xA0,
 	OP_ETM_STOP             = QM_OP_BASE + 0xA1,
@@ -359,6 +360,16 @@ typedef struct _PT_STAT
 	uint64_t last_pc;
 	uint64_t last_x0;
 } PT_STAT, *PPT_STAT;
+
+typedef struct _PT_TRACK_REQUEST
+{
+	int32_t  tgid;
+	uint32_t active;
+	uint64_t va;
+	uint32_t freg_mask;
+	uint32_t pad;
+	uint64_t freg_val64[3];
+} PT_TRACK_REQUEST, *PPT_TRACK_REQUEST;
 
 typedef struct _ETM_REQUEST
 {
