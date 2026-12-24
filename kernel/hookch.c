@@ -584,7 +584,14 @@ static int inline_patch(unsigned long addr, const void *buf, size_t len)
  * 比“物理页写入 + 本核刷缓存”安全得多。GKI 上它通常不导出，运行时解析；
  * 解析不到才退回旧的 inline_patch（并广播刷一次 I-cache）。
  */
-typedef int (*qm_patch_text_fn)(void *addr, u32 *insns, int num);
+#define QM_PATCH_TEXT_INSNS 16
+/*
+ * Must match arch/arm64/include/asm/patching.h:
+ *   int aarch64_insn_patch_text(void *addrs[], u32 insns[], int cnt);
+ * The previous single-address prototype had a different KCFI type and made
+ * this indirect call panic on CFI-enabled kernels.
+ */
+typedef int (*qm_patch_text_fn)(void *addrs[], u32 insns[], int num);
 static qm_patch_text_fn g_qm_patch_text;
 
 static void inline_flush_ipi(void *info)
@@ -596,16 +603,23 @@ static void inline_flush_ipi(void *info)
 
 static int inline_patch_code(unsigned long addr, const void *buf, size_t len)
 {
-	int r;
+	void *addrs[QM_PATCH_TEXT_INSNS];
+	u32 insns[QM_PATCH_TEXT_INSNS];
+	int r, count, i;
 
-	if (!addr || (addr & 3) || !len || (len & 3))
+	if (!addr || !buf || (addr & 3) || !len || (len & 3))
 		return -EINVAL;
+	count = (int)(len / 4);
+	if (count <= 0 || count > QM_PATCH_TEXT_INSNS)
+		return -EINVAL;
+	memcpy(insns, buf, (size_t)count * sizeof(insns[0]));
+	for (i = 0; i < count; i++)
+		addrs[i] = (void *)(addr + (unsigned long)i * 4);
 	if (!g_qm_patch_text)
 		g_qm_patch_text = (qm_patch_text_fn)
 			QM_resolve_sym("aarch64_insn_patch_text");
 	if (g_qm_patch_text)
-		return g_qm_patch_text((void *)addr, (u32 *)buf,
-				       (int)(len / 4));
+		return g_qm_patch_text(addrs, insns, count);
 	r = inline_patch(addr, buf, len);
 	if (r == 0)
 		on_each_cpu(inline_flush_ipi, (void *)addr, 1);
