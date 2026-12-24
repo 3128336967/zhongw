@@ -64,9 +64,11 @@ typedef int (*qm_task_work_add_t)(struct task_struct *,
 				  struct callback_head *, bool);
 #endif
 /*
- * 6.12 起 task_work_cancel() 变成了按 callback 指针取消；
- * 旧的按函数指针取消版本改名为 task_work_cancel_func()。
- * 两者返回值都是被取消的 callback，签名在这里统一。
+ * 5.4 只有按函数指针取消的 task_work_cancel(task, func)；
+ * 5.10+ 提供 task_work_cancel_func(task, func)，同时 task_work_cancel()
+ * 已经改成按 callback 指针取消。这里保存按函数指针取消的版本：
+ * 运行时优先解析 task_work_cancel_func，找不到再回退旧名称，避免用错
+ * 符号/签名而触发 KCFI。
  */
 typedef struct callback_head *(*qm_task_work_cancel_t)(
 	struct task_struct *, void (*)(struct callback_head *));
@@ -103,13 +105,11 @@ void QM_tw_init(void)
 		qm_task_work_add_ptr = (qm_task_work_add_t)
 			QM_resolve_sym("task_work_add");
 	if (!qm_task_work_cancel_ptr) {
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0))
 		qm_task_work_cancel_ptr = (qm_task_work_cancel_t)
 			QM_resolve_sym("task_work_cancel_func");
-#else
-		qm_task_work_cancel_ptr = (qm_task_work_cancel_t)
-			QM_resolve_sym("task_work_cancel");
-#endif
+		if (!qm_task_work_cancel_ptr)
+			qm_task_work_cancel_ptr = (qm_task_work_cancel_t)
+				QM_resolve_sym("task_work_cancel");
 	}
 	if (!qm_task_work_add_ptr)
 		pr_warn(PFX "task_work_add 未解析到, kretprobe 兜底不可用\n");
