@@ -283,6 +283,78 @@ jobs:
             aosp_clang: "msft-mirror-aosp/platform.prebuilts.clang.host.linux-x86@master#clang-r547379"
             full_emu: "1"
             mode: modpost
+          # 补齐当前 5/6 系版本只剩 vivo 模块的缺口，让每个版本都有通用版。
+          # 5.10.246 / 6.12.58 的官方标签只存在于 AOSP 官方仓库，
+          # GitHub 镜像落后，所以这两个目标把 android.googlesource.com 放第一位。
+          - name: android12-5.10.246
+            kernel_version: "5.10.246"
+            urls: >-
+              https://android.googlesource.com/kernel/common
+              https://mirrors.tuna.tsinghua.edu.cn/git/AOSP/kernel/common.git
+            ref: android12-5.10.246_r00
+            zero_versions: "1"
+            config: gki_defconfig
+            cc: "LLVM=1 LLVM_IAS=1"
+            llvmver: "14"
+            llvm_unprefixed: "1"
+            host_common: "0"
+            no_lto: "1"
+            lto_jobs: "2"
+            cfi_two_phase: "1"
+            aosp_clang: "LeafOS-experimental/android_prebuilts_clang_kernel_linux-x86_clang-r450784e@leaf-4.0"
+            full_emu: "1"
+            mode: full
+          - name: android13-5.15.178
+            kernel_version: "5.15.178"
+            urls: >-
+              https://android.googlesource.com/kernel/common
+              https://github.com/aosp-mirror/kernel_common.git
+              https://mirrors.tuna.tsinghua.edu.cn/git/AOSP/kernel/common.git
+            ref: android13-5.15.178_r00
+            zero_versions: "1"
+            config: gki_defconfig
+            cc: "LLVM=1 LLVM_IAS=1"
+            llvmver: "14"
+            llvm_unprefixed: "1"
+            host_common: "0"
+            no_lto: "1"
+            lto_jobs: "2"
+            cfi_two_phase: "1"
+            aosp_clang: "halogenOS/android_prebuilts_clang_host_linux-x86_clang-r487747c@XOS-13.0"
+            full_emu: "1"
+            mode: full
+          - name: android15-6.6.89
+            kernel_version: "6.6.89"
+            urls: >-
+              https://github.com/aosp-mirror/kernel_common.git
+              https://android.googlesource.com/kernel/common
+            ref: android15-6.6.89_r00
+            zero_versions: "1"
+            config: gki_defconfig
+            cc: "LLVM=-18 LLVM_IAS=1"
+            llvmver: "18"
+            llvm_unprefixed: "0"
+            host_common: "0"
+            no_lto: "0"
+            aosp_clang: "ag-sdc-ci/prebuilts_host_clang-r510928@universal"
+            full_emu: "1"
+            mode: modpost
+          - name: android16-6.12.58
+            kernel_version: "6.12.58"
+            urls: >-
+              https://android.googlesource.com/kernel/common
+              https://github.com/aosp-mirror/kernel_common.git
+            ref: android16-6.12.58_r00
+            zero_versions: "1"
+            config: gki_defconfig
+            cc: "LLVM=-19 LLVM_IAS=1"
+            llvmver: "19"
+            llvm_unprefixed: "0"
+            host_common: "0"
+            no_lto: "0"
+            aosp_clang: "msft-mirror-aosp/platform.prebuilts.clang.host.linux-x86@master#clang-r530567"
+            full_emu: "1"
+            mode: modpost
 
     steps:
       - name: Checkout driver source
@@ -1267,6 +1339,17 @@ jobs:
             cat /tmp/wt-gki-6124.log
             exit 1
           fi
+
+          # 补齐当前只能是 vivo 版的四个 5/6 内核版本后，
+          # 它们也必须各有一个可用的通用载荷。
+          for GV in 5.10.246 5.15.178 6.6.89 6.12.58; do
+            if ! QM_KVER_FORCE="${GV}-test" /tmp/wt "" \
+                >"/tmp/wt-gki-${GV}.log" 2>&1; then
+              echo "::error::缺少通用 ${GV} 载荷"
+              cat "/tmp/wt-gki-${GV}.log"
+              exit 1
+            fi
+          done
 
           # MT6878 的 vivo 6.1.145 专用模块只能在强制 MT6878 时选中；
           # 强制 SM8650 时必须拒绝，绝不能把 MT6878 模块刷进骁龙 GKI。
