@@ -25,6 +25,8 @@
 #define IPIBP_MDSCR_MDE		(1ULL << 13)
 #define IPIBP_MDSCR_KDE		(1ULL << 15)
 #define IPIBP_HWREG_MAX		16
+#define IPIBP_TRACK_STACK_OFF	128
+#define IPIBP_TRACK_SKIP_BYTES	8
 
 #ifndef PTRACE_GETREGSET
 #define PTRACE_GETREGSET		0x4204
@@ -88,6 +90,9 @@ struct ipibp_tid_slot {
 	bool on;
 	atomic_t hits;
 	u64 last_pc;
+	u32 track_mode;
+	u32 track_active;
+	u32 track_val[3];
 };
 
 static struct ipibp_tid_slot g_tid_slots[IPIBP_MAX_POINTS];
@@ -684,18 +689,66 @@ static int ipibp_tid_parse(u32 ctl, u64 addr, u32 *bp_type, u64 *bp_len)
 	return 0;
 }
 
+/*
+ * 未追踪帧：需要在跳过两条存储指令前，把目标线程原生的 S0/S1/S2
+ * 写回它的栈。只读寄存器，不声明向量 clobber，避免编译器为了保存
+ * 被破坏的 FP/SIMD 临时值而改动用户现场。独立 noinline。
+ */
+static noinline void ipibp_tid_native_rot(u32 vals[3])
+{
+	u32 v0, v1, v2;
+
+	asm volatile("fmov %w0, s0\n\t"
+		     "fmov %w1, s1\n\t"
+		     "fmov %w2, s2\n\t"
+		     : "=r"(v0), "=r"(v1), "=r"(v2));
+	vals[0] = v0;
+	vals[1] = v1;
+	vals[2] = v2;
+}
+
 static void ipibp_tid_hit(struct perf_event *event,
 			  struct perf_sample_data *data,
 			  struct pt_regs *regs)
 {
 	struct ipibp_tid_slot *s =
 		(struct ipibp_tid_slot *)event->overflow_handler_context;
+	u64 pc;
+	u64 dst;
+	u32 vals[3];
 
 	(void)data;
 	if (!s || !regs)
 		return;
+	pc = instruction_pointer(regs);
 	atomic_inc(&s->hits);
-	WRITE_ONCE(s->last_pc, instruction_pointer(regs));
+	WRITE_ONCE(s->last_pc, pc);
+
+	if (!READ_ONCE(s->track_mode))
+		return;
+
+	if (READ_ONCE(s->track_active)) {
+		vals[0] = READ_ONCE(s->track_val[0]);
+		vals[1] = READ_ONCE(s->track_val[1]);
+		vals[2] = READ_ONCE(s->track_val[2]);
+	} else {
+		ipibp_tid_native_rot(vals);
+	}
+
+	/*
+	 * 追踪目标处是：
+	 *   stp  s0, s1, [x29, #-128]
+	 *   stur s2,     [x29, #-120]
+	 * 两条指令只把三个旋转分量写到当前帧栈。把 12 字节直接写进去，
+	 * 再把 PC 推进两条指令。这样就不需要单步执行断点，避免 arm64
+	 * 自定义 perf overflow handler 在同一指令上反复重触发。
+	 */
+	dst = (u64)regs->regs[29] - IPIBP_TRACK_STACK_OFF;
+	if (regs->regs[29] >= IPIBP_TRACK_STACK_OFF &&
+	    access_ok((void __user *)(unsigned long)dst, sizeof(vals)))
+		(void)QM_copy_to_user_nofault((void __user *)(unsigned long)dst,
+					      vals, sizeof(vals));
+	regs->pc = pc + IPIBP_TRACK_SKIP_BYTES;
 }
 
 static void ipibp_tid_clear_locked(struct ipibp_tid_slot *s)
@@ -868,6 +921,42 @@ void ipibp_tid_clear_all(void)
 	mutex_unlock(&g_tid_lock);
 }
 
+static int ipibp_tid_track_set(struct ipibp_req *req)
+{
+	struct ipibp_tid_slot *s;
+	u32 vals[3];
+	u32 type;
+	int r = 0;
+
+	if (req->slot >= IPIBP_MAX_POINTS)
+		return -EINVAL;
+	if (!req->addr)
+		return -EINVAL;
+	if (copy_from_user(vals, (void __user *)(unsigned long)req->addr,
+			   sizeof(vals)))
+		return -EFAULT;
+
+	mutex_lock(&g_tid_lock);
+	s = &g_tid_slots[req->slot];
+	if (!s->used || s->tid != req->rsv) {
+		r = -ENOENT;
+		goto out;
+	}
+	type = (s->ctl & IPIBP_TYPE_MASK) >> IPIBP_TYPE_SHIFT;
+	if (type != IPIBP_TYPE_X) {
+		r = -EINVAL;
+		goto out;
+	}
+	s->track_val[0] = vals[0];
+	s->track_val[1] = vals[1];
+	s->track_val[2] = vals[2];
+	WRITE_ONCE(s->track_active, req->ctl ? 1U : 0U);
+	WRITE_ONCE(s->track_mode, 1U);
+out:
+	mutex_unlock(&g_tid_lock);
+	return r;
+}
+
 static long ipibp_tid_control(struct ipibp_req *req, void __user *uarg)
 {
 	switch (req->action) {
@@ -881,6 +970,8 @@ static long ipibp_tid_control(struct ipibp_req *req, void __user *uarg)
 		return ipibp_tid_clear(req);
 	case IPIBP_ACT_QUERY:
 		return ipibp_tid_query(req, uarg);
+	case IPIBP_ACT_TRACK:
+		return ipibp_tid_track_set(req);
 	default:
 		return -EINVAL;
 	}
@@ -896,6 +987,8 @@ long ipibp_control(void __user *uarg)
 		return -EINVAL;
 	if (copy_from_user(&req, uarg, sizeof(req)))
 		return -EFAULT;
+	if (req.action == IPIBP_ACT_TRACK_INFO)
+		return (long)IPIBP_TRACK_MAGIC;
 	if (req.rsv)
 		return ipibp_tid_control(&req, uarg);
 

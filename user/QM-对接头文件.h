@@ -42,6 +42,9 @@ struct QM_rt_hdr {
 #define IPIBP_ACT_DISABLE    2
 #define IPIBP_ACT_CLEAR      3
 #define IPIBP_ACT_QUERY      4
+#define IPIBP_ACT_TRACK      5
+#define IPIBP_ACT_TRACK_INFO 6
+#define IPIBP_TRACK_MAGIC    0x49504250u
 #define IPIBP_BCR_E          (1u << 0)
 #define IPIBP_BCR_PMC        (0x2u << 1)
 #define IPIBP_BCR_BAS_MATCH  (0x3u << 5)
@@ -274,7 +277,7 @@ static inline void QM_paras_fill(QM_PARAS_HDR &h, uint32_t seq,
 
 #define QM_DEV_MISC  "/dev/QMc"
 #define QM_DEV_NULL  "/dev/null"
-#define QM_DEV_LOCAL "/data/data/%s/code_cache/QMc"
+#define QM_DEV_LOCAL "/data/data/%s/files/QMc"
 
 #define MMAP_PID_SHIFT 32
 #define MMAP_OFF_MASK  0xFFFFFFFFULL
@@ -1731,6 +1734,29 @@ public:
 		if (ret == 0)
 			*out = u.st;
 		return ret;
+	}
+
+	int ipibp_track_set(uint32_t slot, uint32_t tid, bool active,
+			    const float *vals)
+	{
+		struct ipibp_req r;
+		if (!vals)
+			return -1;
+		memset(&r, 0, sizeof(r));
+		r.action = IPIBP_ACT_TRACK;
+		r.slot = slot;
+		r.rsv = tid;
+		r.ctl = active ? 1u : 0u;
+		r.addr = (uint64_t)(uintptr_t)vals;
+		return (int)xfer_impl(QM_OP_IPIBP, (uintptr_t)&r);
+	}
+
+	long ipibp_track_info()
+	{
+		struct ipibp_req r;
+		memset(&r, 0, sizeof(r));
+		r.action = IPIBP_ACT_TRACK_INFO;
+		return xfer_impl(QM_OP_IPIBP, (uintptr_t)&r);
 	}
 
 	int touch_status(struct touch_status *out)

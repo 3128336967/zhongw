@@ -34,8 +34,8 @@
 #define QM_CHAN_FD        0x5745u
 #define QM_RT_FD_BASE     0x5A0u
 #define QM_RT_FD_PROBE    (QM_RT_FD_BASE + 0xFFu)
-/* 自检使用的隐藏文件示例，放在启动器应用私有 code_cache 目录。 */
-#define QM_TEST_HIDE_FILE "data/data/%s/code_cache/QM_test.ko"
+/* 自检使用的隐藏文件示例，放在启动器应用私有 files 目录。 */
+#define QM_TEST_HIDE_FILE "data/data/%s/files/QM_test.ko"
 
 struct QM_rt_hdr { uint32_t pid, pad; uint64_t a, b, c; };
 #define QM_HOOK_PROBE_OP  0xFFFFFFFFu

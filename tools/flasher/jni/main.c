@@ -334,7 +334,7 @@ static void choose_comm(struct cfg *c)
 }
 
 /*
- * 配置路径由启动器通过 QM_CFG_PATH 传入应用私有 code_cache 目录；
+ * 配置路径由启动器通过 QM_CFG_PATH 传入应用私有 files 目录；
  * 未传入时不读写配置，避免落到公共临时目录。
  */
 static const char *cfg_path(void)

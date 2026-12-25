@@ -14,6 +14,11 @@
 #define IPIBP_ACT_DISABLE	2
 #define IPIBP_ACT_CLEAR		3
 #define IPIBP_ACT_QUERY		4
+/* per-TID 硬件追踪：rsv=tid，addr=用户态 float[3]，ctl=本帧是否覆盖 */
+#define IPIBP_ACT_TRACK		5
+/* 新驱动能力探测：ipibp_control 返回 IPIBP_TRACK_MAGIC */
+#define IPIBP_ACT_TRACK_INFO	6
+#define IPIBP_TRACK_MAGIC	0x49504250u
 
 #define IPIBP_BCR_E		(1u << 0)
 #define IPIBP_BCR_PMC		(0x2u << 1)
