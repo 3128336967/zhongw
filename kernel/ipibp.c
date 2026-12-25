@@ -693,9 +693,13 @@ static int ipibp_tid_parse(u32 ctl, u64 addr, u32 *bp_type, u64 *bp_len)
  * 未追踪帧：需要在跳过两条存储指令前，把目标线程原生的 S0/S1/S2
  * 写回它的栈。只读寄存器，不声明向量 clobber，避免编译器为了保存
  * 被破坏的 FP/SIMD 临时值而改动用户现场。独立 noinline。
+ *
+ * 5.4 的 full_emu=0 构建仍带 -mgeneral-regs-only，不能用完整模拟器的
+ * 全局 FP 开关。两个小函数单独用函数级 target 打开 FP，仅放开读写
+ * S0/S1/S2 所需的指令。
  */
-#ifdef QM_USE_FULL_EMULATOR
-static noinline void ipibp_tid_native_rot(u32 vals[3])
+static __attribute__((noinline, target("fp-armv8")))
+void ipibp_tid_native_rot(u32 vals[3])
 {
 	u32 v0, v1, v2;
 
@@ -713,7 +717,8 @@ static noinline void ipibp_tid_native_rot(u32 vals[3])
  * 因此追踪激活时除了写栈，还必须把 S0-S2 一起改成追踪值。
  * 只写低 32 位；其余 S 寄存器保持原值。
  */
-static noinline void ipibp_tid_write_rot(const u32 vals[3])
+static __attribute__((noinline, target("fp-armv8")))
+void ipibp_tid_write_rot(const u32 vals[3])
 {
 	asm volatile("fmov s0, %w0\n\t"
 		     "fmov s1, %w1\n\t"
@@ -722,7 +727,6 @@ static noinline void ipibp_tid_write_rot(const u32 vals[3])
 		     : "r"(vals[0]), "r"(vals[1]), "r"(vals[2])
 		     : "memory");
 }
-#endif
 
 static void ipibp_tid_hit(struct perf_event *event,
 			  struct perf_sample_data *data,
@@ -739,7 +743,6 @@ static void ipibp_tid_hit(struct perf_event *event,
 	atomic_inc(&s->hits);
 	WRITE_ONCE(s->last_pc, pc);
 
-#ifdef QM_USE_FULL_EMULATOR
 	if (!READ_ONCE(s->track_mode))
 		return;
 
@@ -779,9 +782,6 @@ static void ipibp_tid_hit(struct perf_event *event,
 		if (active)
 			ipibp_tid_write_rot(vals);
 	}
-#else
-	(void)pc;
-#endif
 }
 
 static void ipibp_tid_clear_locked(struct ipibp_tid_slot *s)
@@ -954,7 +954,6 @@ void ipibp_tid_clear_all(void)
 	mutex_unlock(&g_tid_lock);
 }
 
-#ifdef QM_USE_FULL_EMULATOR
 static int ipibp_tid_track_set(struct ipibp_req *req)
 {
 	struct ipibp_tid_slot *s;
@@ -990,7 +989,6 @@ out:
 	mutex_unlock(&g_tid_lock);
 	return r;
 }
-#endif
 
 static long ipibp_tid_control(struct ipibp_req *req, void __user *uarg)
 {
@@ -1005,10 +1003,8 @@ static long ipibp_tid_control(struct ipibp_req *req, void __user *uarg)
 		return ipibp_tid_clear(req);
 	case IPIBP_ACT_QUERY:
 		return ipibp_tid_query(req, uarg);
-#ifdef QM_USE_FULL_EMULATOR
 	case IPIBP_ACT_TRACK:
 		return ipibp_tid_track_set(req);
-#endif
 	default:
 		return -EINVAL;
 	}
@@ -1024,10 +1020,8 @@ long ipibp_control(void __user *uarg)
 		return -EINVAL;
 	if (copy_from_user(&req, uarg, sizeof(req)))
 		return -EFAULT;
-#ifdef QM_USE_FULL_EMULATOR
 	if (req.action == IPIBP_ACT_TRACK_INFO)
 		return (long)IPIBP_TRACK_MAGIC;
-#endif
 	if (req.rsv)
 		return ipibp_tid_control(&req, uarg);
 
