@@ -56,6 +56,7 @@ struct QM_pt_slot {
 	u64 track_val[PT_TRACK_REGS];
 	u32 track_mask;
 	u8  track_active;
+	u8  armed;
 };
 
 static struct QM_pt_slot g_pt[QM_PT_MAX];
@@ -75,6 +76,15 @@ static void pt_put_ctx(void)
 {
 	if (atomic_dec_and_test(&g_pt_users))
 		wake_up_all(&g_pt_wq);
+}
+
+static void pt_mark_unarmed(struct QM_pt_slot *s)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&g_pt_lock, flags);
+	s->armed = 0;
+	spin_unlock_irqrestore(&g_pt_lock, flags);
 }
 
 static struct QM_pt_slot *pt_find_locked(struct mm_struct *mm, u64 va)
@@ -112,6 +122,7 @@ static int pt_sync_handler(struct kprobe *kp, struct pt_regs *kregs)
 	u64 track_val[PT_TRACK_REGS] = {0};
 	u32 track_mask = 0;
 	bool track_active = false;
+	bool target_hit = false;
 	int i;
 
 	(void)kp;
@@ -155,6 +166,7 @@ static int pt_sync_handler(struct kprobe *kp, struct pt_regs *kregs)
 		if (s->pin.valid)
 			QM_pte_pin_write(&s->pin, (unsigned long)s->st.va,
 					 ~(pteval_t)0, s->orig);
+		pt_mark_unarmed(s);
 		goto out;
 	}
 	read_all_q_regs(fp);
@@ -171,6 +183,17 @@ static int pt_sync_handler(struct kprobe *kp, struct pt_regs *kregs)
 					if (track_mask & (1u << i))
 						fp->q[i] = (__uint128_t)track_val[i];
 				}
+				/*
+				 * 只执行目标指令本身，随后恢复页表。追踪值在
+				 * 这一条指令执行前已经写入，后续函数体走原生
+				 * 硬件执行，避免整页反复软件模拟造成开火卡顿。
+				 */
+				if (!emulate_inst(regs, fp, 0)) {
+					batch_ok = false;
+					break;
+				}
+				target_hit = true;
+				break;
 			}
 			if (!emulate_inst(regs, fp, 0)) {
 				batch_ok = false;
@@ -181,6 +204,15 @@ static int pt_sync_handler(struct kprobe *kp, struct pt_regs *kregs)
 	write_all_q_regs(fp);
 	kfree(fp);
 
+	if (target_hit) {
+		if (s->pin.valid)
+			QM_pte_pin_write(&s->pin, (unsigned long)s->st.va,
+					 ~(pteval_t)0, s->orig);
+		pt_mark_unarmed(s);
+		pt_put_ctx();
+		return 1;
+	}
+
 	if (!batch_ok) {
 		/*
 		 * 当前指令原生重试：先恢复原始 PTE，再交回原来的
@@ -189,6 +221,7 @@ static int pt_sync_handler(struct kprobe *kp, struct pt_regs *kregs)
 		if (s->pin.valid)
 			QM_pte_pin_write(&s->pin, (unsigned long)s->st.va,
 					 ~(pteval_t)0, s->orig);
+		pt_mark_unarmed(s);
 		goto out;
 	}
 
@@ -248,11 +281,13 @@ int QM_pt_track_set(pid_t tgid, u64 va, u32 active, u32 freg_mask,
 {
 	struct QM_pt_slot *s = NULL;
 	unsigned long flags;
+	bool arm = false, disarm = false;
 	int i, j;
 
 	if (!vals || (va & 3) || (freg_mask & ~0x7u))
 		return -EINVAL;
 
+	mutex_lock(&g_pt_ctl_lock);
 	spin_lock_irqsave(&g_pt_lock, flags);
 	for (i = 0; i < QM_PT_MAX; i++) {
 		struct QM_pt_slot *c = &g_pt[i];
@@ -266,10 +301,28 @@ int QM_pt_track_set(pid_t tgid, u64 va, u32 active, u32 freg_mask,
 		c->track_active = active ? 1 : 0;
 		for (j = 0; j < PT_TRACK_REGS; j++)
 			c->track_val[j] = vals[j];
+		if (c->track_active) {
+			if (!c->armed) {
+				c->armed = 1;
+				arm = true;
+			}
+		} else if (c->armed) {
+			c->armed = 0;
+			disarm = true;
+		}
 		s = c;
 		break;
 	}
 	spin_unlock_irqrestore(&g_pt_lock, flags);
+	if (s) {
+		if (arm && s->pin.valid)
+			QM_pte_pin_write(&s->pin, (unsigned long)s->st.va,
+					 (pteval_t)PTE_UXN, (pteval_t)PTE_UXN);
+		else if (disarm && s->pin.valid)
+			QM_pte_pin_write(&s->pin, (unsigned long)s->st.va,
+					 ~(pteval_t)0, s->orig);
+	}
+	mutex_unlock(&g_pt_ctl_lock);
 
 	return s ? 0 : -ENOENT;
 }
@@ -338,6 +391,7 @@ int QM_pt_add(pid_t tgid, u64 va, u64 len, u32 kind)
 	s->track_va = 0;
 	s->track_mask = 0;
 	s->track_active = 0;
+	s->armed = 1;
 	memset(s->track_val, 0, sizeof(s->track_val));
 	spin_unlock_irqrestore(&g_pt_lock, flags);
 
