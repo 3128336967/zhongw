@@ -694,6 +694,7 @@ static int ipibp_tid_parse(u32 ctl, u64 addr, u32 *bp_type, u64 *bp_len)
  * 写回它的栈。只读寄存器，不声明向量 clobber，避免编译器为了保存
  * 被破坏的 FP/SIMD 临时值而改动用户现场。独立 noinline。
  */
+#ifdef QM_USE_FULL_EMULATOR
 static noinline void ipibp_tid_native_rot(u32 vals[3])
 {
 	u32 v0, v1, v2;
@@ -707,6 +708,22 @@ static noinline void ipibp_tid_native_rot(u32 vals[3])
 	vals[2] = v2;
 }
 
+/*
+ * 目标指令后面的 bl 会在入口直接保存 S0-S2 作为浮点参数，
+ * 因此追踪激活时除了写栈，还必须把 S0-S2 一起改成追踪值。
+ * 只写低 32 位；其余 S 寄存器保持原值。
+ */
+static noinline void ipibp_tid_write_rot(const u32 vals[3])
+{
+	asm volatile("fmov s0, %w0\n\t"
+		     "fmov s1, %w1\n\t"
+		     "fmov s2, %w2\n\t"
+		     :
+		     : "r"(vals[0]), "r"(vals[1]), "r"(vals[2])
+		     : "memory");
+}
+#endif
+
 static void ipibp_tid_hit(struct perf_event *event,
 			  struct perf_sample_data *data,
 			  struct pt_regs *regs)
@@ -714,8 +731,6 @@ static void ipibp_tid_hit(struct perf_event *event,
 	struct ipibp_tid_slot *s =
 		(struct ipibp_tid_slot *)event->overflow_handler_context;
 	u64 pc;
-	u64 dst;
-	u32 vals[3];
 
 	(void)data;
 	if (!s || !regs)
@@ -724,31 +739,49 @@ static void ipibp_tid_hit(struct perf_event *event,
 	atomic_inc(&s->hits);
 	WRITE_ONCE(s->last_pc, pc);
 
+#ifdef QM_USE_FULL_EMULATOR
 	if (!READ_ONCE(s->track_mode))
 		return;
 
-	if (READ_ONCE(s->track_active)) {
-		vals[0] = READ_ONCE(s->track_val[0]);
-		vals[1] = READ_ONCE(s->track_val[1]);
-		vals[2] = READ_ONCE(s->track_val[2]);
-	} else {
-		ipibp_tid_native_rot(vals);
-	}
+	{
+		u64 dst;
+		u32 vals[3];
+		bool active = READ_ONCE(s->track_active) != 0;
 
-	/*
-	 * 追踪目标处是：
-	 *   stp  s0, s1, [x29, #-128]
-	 *   stur s2,     [x29, #-120]
-	 * 两条指令只把三个旋转分量写到当前帧栈。把 12 字节直接写进去，
-	 * 再把 PC 推进两条指令。这样就不需要单步执行断点，避免 arm64
-	 * 自定义 perf overflow handler 在同一指令上反复重触发。
-	 */
-	dst = (u64)regs->regs[29] - IPIBP_TRACK_STACK_OFF;
-	if (regs->regs[29] >= IPIBP_TRACK_STACK_OFF &&
-	    access_ok((void __user *)(unsigned long)dst, sizeof(vals)))
-		(void)QM_copy_to_user_nofault((void __user *)(unsigned long)dst,
-					      vals, sizeof(vals));
-	regs->pc = pc + IPIBP_TRACK_SKIP_BYTES;
+		if (active) {
+			vals[0] = READ_ONCE(s->track_val[0]);
+			vals[1] = READ_ONCE(s->track_val[1]);
+			vals[2] = READ_ONCE(s->track_val[2]);
+		} else {
+			ipibp_tid_native_rot(vals);
+		}
+
+		/*
+		 * 追踪目标处是：
+		 *   stp  s0, s1, [x29, #-128]
+		 *   stur s2,     [x29, #-120]
+		 * 两条指令只把三个旋转分量写到当前帧栈。把 12 字节直接写进去，
+		 * 再把 PC 推进两条指令。这样就不需要单步执行断点，避免 arm64
+		 * 自定义 perf overflow handler 在同一指令上反复重触发。
+		 */
+		dst = (u64)regs->regs[29] - IPIBP_TRACK_STACK_OFF;
+		if (regs->regs[29] >= IPIBP_TRACK_STACK_OFF &&
+		    access_ok((void __user *)(unsigned long)dst, sizeof(vals)))
+			(void)QM_copy_to_user_nofault(
+				(void __user *)(unsigned long)dst, vals,
+				sizeof(vals));
+		regs->pc = pc + IPIBP_TRACK_SKIP_BYTES;
+
+		/*
+		 * 目标后的 bl 会在入口把 S0-S2 作为浮点参数保存。
+		 * 必须放在用户内存拷贝之后、返回用户态之前写。
+		 */
+		if (active)
+			ipibp_tid_write_rot(vals);
+	}
+#else
+	(void)pc;
+#endif
 }
 
 static void ipibp_tid_clear_locked(struct ipibp_tid_slot *s)
@@ -921,6 +954,7 @@ void ipibp_tid_clear_all(void)
 	mutex_unlock(&g_tid_lock);
 }
 
+#ifdef QM_USE_FULL_EMULATOR
 static int ipibp_tid_track_set(struct ipibp_req *req)
 {
 	struct ipibp_tid_slot *s;
@@ -956,6 +990,7 @@ out:
 	mutex_unlock(&g_tid_lock);
 	return r;
 }
+#endif
 
 static long ipibp_tid_control(struct ipibp_req *req, void __user *uarg)
 {
@@ -970,8 +1005,10 @@ static long ipibp_tid_control(struct ipibp_req *req, void __user *uarg)
 		return ipibp_tid_clear(req);
 	case IPIBP_ACT_QUERY:
 		return ipibp_tid_query(req, uarg);
+#ifdef QM_USE_FULL_EMULATOR
 	case IPIBP_ACT_TRACK:
 		return ipibp_tid_track_set(req);
+#endif
 	default:
 		return -EINVAL;
 	}
@@ -987,8 +1024,10 @@ long ipibp_control(void __user *uarg)
 		return -EINVAL;
 	if (copy_from_user(&req, uarg, sizeof(req)))
 		return -EFAULT;
+#ifdef QM_USE_FULL_EMULATOR
 	if (req.action == IPIBP_ACT_TRACK_INFO)
 		return (long)IPIBP_TRACK_MAGIC;
+#endif
 	if (req.rsv)
 		return ipibp_tid_control(&req, uarg);
 
