@@ -26,7 +26,7 @@
 #define QM_CHAN_FD         0x5745u
 #define QM_RT_FD_BASE      0x5A0u
 #define QM_RT_FD_PROBE     (QM_RT_FD_BASE + 0xFFu)
-#define QM_CHAN_INFO_MAGIC 0x514D0003u
+#define QM_CHAN_INFO_MAGIC 0x514D0004u
 
 struct QM_rt_hdr {
 	uint32_t pid;
