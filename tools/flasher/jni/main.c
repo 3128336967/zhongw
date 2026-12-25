@@ -26,7 +26,7 @@
 #define QM_CHAN_PROBE_OK    0x57434F4Eu
 #define QM_HOOK_PROBE_OLD   0x57444F4Eu
 #define QM_OP_CHAN_INFO     (0x574E0000u + 0x65u)
-#define QM_CHAN_INFO_MAGIC  0x514D0002u
+#define QM_CHAN_INFO_MAGIC  0x514D0003u
 
 /* 与 kernel/hookch.h 的 struct QM_rt_hdr 布局一致 */
 struct qm_rt_hdr {
