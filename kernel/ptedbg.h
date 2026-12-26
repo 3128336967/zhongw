@@ -35,6 +35,12 @@ struct QM_pt_stat {
 	u64   hits;
 	u64   last_pc;
 	u64   last_x0;
+	u64   target_hits;
+	u64   target_errors;
+	u64   lr_mismatches;
+	u64   last_target_lr;
+	u32   armed;
+	u32   pad2;
 };
 
 int  QM_pt_add(pid_t tgid, u64 va, u64 len, u32 kind);
@@ -43,7 +49,7 @@ void QM_pt_clear(void);
 int  QM_pt_release_tgid(pid_t tgid);   /* 目标退出后回收其全部槽位 */
 int  QM_pt_query(struct QM_pt_stat *out, int max);
 int  QM_pt_track_set(pid_t tgid, u64 va, u32 active, u32 freg_mask,
-		     const u64 vals[3], u32 lr_delta);
+		     const u64 vals[3], u32 lr_delta, u32 post_insns);
 int  QM_pt_init(void);
 void QM_pt_exit(void);
 

@@ -56,6 +56,7 @@ struct QM_pt_slot {
 	u64 track_val[PT_TRACK_REGS];
 	u32 track_mask;
 	u32 track_lr_delta;
+	u32 track_post_insns;
 	u8  track_active;
 	u8  armed;
 };
@@ -123,8 +124,14 @@ static int pt_sync_handler(struct kprobe *kp, struct pt_regs *kregs)
 	u64 track_val[PT_TRACK_REGS] = {0};
 	u32 track_mask = 0;
 	u32 track_lr_delta = 0;
+	u32 track_post_insns = 0;
 	bool track_active = false;
 	bool target_hit = false;
+	bool target_seen = false;
+	bool target_error = false;
+	bool lr_mismatch = false;
+	u64 target_lr = 0;
+	u32 post_i;
 	int i;
 
 	(void)kp;
@@ -154,6 +161,7 @@ static int pt_sync_handler(struct kprobe *kp, struct pt_regs *kregs)
 			track_va = s->track_va;
 			track_mask = s->track_mask;
 			track_lr_delta = s->track_lr_delta;
+			track_post_insns = s->track_post_insns;
 			for (i = 0; i < PT_TRACK_REGS; i++)
 				track_val[i] = s->track_val[i];
 		}
@@ -187,26 +195,42 @@ static int pt_sync_handler(struct kprobe *kp, struct pt_regs *kregs)
 			 * 调用继续正常模拟，页表保持武装，等待同一轮里的目标
 			 * 调用。
 			 */
-			if (track_active && regs->pc == track_va &&
+			if (track_active && regs->pc == track_va) {
+				target_seen = true;
+				target_lr = regs->regs[30];
+			}
+			if (target_seen && regs->pc == track_va &&
 			    (!track_lr_delta ||
-			     regs->regs[30] ==
-				     track_va + (u64)track_lr_delta)) {
+			     target_lr == track_va + (u64)track_lr_delta)) {
 				for (i = 0; i < PT_TRACK_REGS; i++) {
 					if (track_mask & (1u << i))
 						fp->q[i] = (__uint128_t)track_val[i];
 				}
 				/*
-				 * 只执行目标指令本身，随后恢复页表。追踪值在
-				 * 这一条指令执行前已经写入，后续函数体走原生
-				 * 硬件执行，避免整页反复软件模拟造成开火卡顿。
+				 * 先执行目标指令；再按 helper 的 post_insns 继续
+				 * 模拟调用者紧随其后的指令。G 路径上调用者会
+				 * 立刻把 S0-S2 写栈，这里在模拟器内完成写栈，
+				 * 不依赖 FP 寄存器跨异常返回后的持久性。
 				 */
 				if (!emulate_inst(regs, fp, 0)) {
+					target_error = true;
 					batch_ok = false;
 					break;
 				}
+				for (post_i = 0; post_i < track_post_insns; post_i++) {
+					if (!emulate_inst(regs, fp, 0)) {
+						target_error = true;
+						batch_ok = false;
+						break;
+					}
+				}
+				if (!batch_ok)
+					break;
 				target_hit = true;
 				break;
 			}
+			if (target_seen && regs->pc == track_va)
+				lr_mismatch = true;
 			if (!emulate_inst(regs, fp, 0)) {
 				batch_ok = false;
 				break;
@@ -215,6 +239,18 @@ static int pt_sync_handler(struct kprobe *kp, struct pt_regs *kregs)
 	}
 	write_all_q_regs(fp);
 	kfree(fp);
+
+	if (target_seen) {
+		spin_lock_irqsave(&g_pt_lock, flags);
+		if (target_hit)
+			s->st.target_hits++;
+		else if (lr_mismatch)
+			s->st.lr_mismatches++;
+		else if (target_error)
+			s->st.target_errors++;
+		s->st.last_target_lr = target_lr;
+		spin_unlock_irqrestore(&g_pt_lock, flags);
+	}
 
 	if (target_hit) {
 		if (s->pin.valid)
@@ -289,14 +325,15 @@ static void pt_del_locked(struct QM_pt_slot *s)
 }
 
 int QM_pt_track_set(pid_t tgid, u64 va, u32 active, u32 freg_mask,
-		    const u64 vals[PT_TRACK_REGS], u32 lr_delta)
+		    const u64 vals[PT_TRACK_REGS], u32 lr_delta,
+		    u32 post_insns)
 {
 	struct QM_pt_slot *s = NULL;
 	unsigned long flags;
 	bool arm = false, disarm = false;
 	int i, j;
 
-	if (!vals || (va & 3) || (freg_mask & ~0x7u))
+	if (!vals || (va & 3) || (freg_mask & ~0x7u) || post_insns > 32u)
 		return -EINVAL;
 
 	mutex_lock(&g_pt_ctl_lock);
@@ -312,6 +349,7 @@ int QM_pt_track_set(pid_t tgid, u64 va, u32 active, u32 freg_mask,
 		c->track_mask = freg_mask & 0x7u;
 		c->track_active = active ? 1 : 0;
 		c->track_lr_delta = lr_delta;
+		c->track_post_insns = post_insns;
 		for (j = 0; j < PT_TRACK_REGS; j++)
 			c->track_val[j] = vals[j];
 		if (c->track_active) {
@@ -493,7 +531,9 @@ int QM_pt_query(struct QM_pt_stat *out, int max)
 	for (i = 0; i < QM_PT_MAX && n < max; i++) {
 		if (!g_pt[i].st.used)
 			continue;
-		out[n++] = g_pt[i].st;
+		out[n] = g_pt[i].st;
+		out[n].armed = g_pt[i].armed;
+		n++;
 	}
 	spin_unlock_irqrestore(&g_pt_lock, flags);
 	return n;

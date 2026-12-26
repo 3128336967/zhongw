@@ -78,7 +78,7 @@ enum OPERATIONS
 	OP_VINPUT_EVENT         = QM_OP_BASE + 0xB9,
 	OP_VINPUT_ACTIVE        = QM_OP_BASE + 0xBA,
 };
-#define QM_CHAN_INFO_MAGIC 0x514D0006u
+#define QM_CHAN_INFO_MAGIC 0x514D0007u
 enum READ_MODE
 {
 	MODE_FAST = 0,
@@ -359,6 +359,12 @@ typedef struct _PT_STAT
 	uint64_t hits;
 	uint64_t last_pc;
 	uint64_t last_x0;
+	uint64_t target_hits;
+	uint64_t target_errors;
+	uint64_t lr_mismatches;
+	uint64_t last_target_lr;
+	uint32_t armed;
+	uint32_t pad2;
 } PT_STAT, *PPT_STAT;
 
 typedef struct _PT_TRACK_REQUEST
@@ -370,6 +376,9 @@ typedef struct _PT_TRACK_REQUEST
 	/* 非0时只在 LR == va + lr_delta 的调用里写入追踪值；0=旧行为。 */
 	uint32_t lr_delta;
 	uint64_t freg_val64[3];
+	/* 命中目标后继续模拟的调用者指令数，用于把返回值落盘/写栈。 */
+	uint32_t post_insns;
+	uint32_t pad2;
 } PT_TRACK_REQUEST, *PPT_TRACK_REQUEST;
 
 typedef struct _ETM_REQUEST

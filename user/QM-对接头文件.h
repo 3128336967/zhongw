@@ -26,7 +26,7 @@
 #define QM_CHAN_FD         0x5745u
 #define QM_RT_FD_BASE      0x5A0u
 #define QM_RT_FD_PROBE     (QM_RT_FD_BASE + 0xFFu)
-#define QM_CHAN_INFO_MAGIC 0x514D0006u
+#define QM_CHAN_INFO_MAGIC 0x514D0007u
 
 struct QM_rt_hdr {
 	uint32_t pid;
@@ -1466,6 +1466,12 @@ public:
 		uint64_t hits;
 		uint64_t last_pc;
 		uint64_t last_x0;
+		uint64_t target_hits;
+		uint64_t target_errors;
+		uint64_t lr_mismatches;
+		uint64_t last_target_lr;
+		uint32_t armed;
+		uint32_t pad2;
 	};
 	struct pt_track_request {
 		int32_t  tgid;
@@ -1475,6 +1481,9 @@ public:
 		/* 非0时只在 LR == va + lr_delta 的调用里写入追踪值；0=旧行为。 */
 		uint32_t lr_delta;
 		uint64_t freg_val64[3];
+		/* 命中后继续模拟的调用者指令数，用于把目标值写入调用者栈。 */
+		uint32_t post_insns;
+		uint32_t pad2;
 	};
 
 	int pt_add(int32_t tgid, uint64_t va, uint64_t len, uint32_t kind)
@@ -1499,7 +1508,7 @@ public:
 	}
 	int pt_track_set_mask(int32_t tgid, uint64_t va, uint32_t active,
 			      uint32_t freg_mask, float x, float y, float z,
-			      uint32_t lr_delta = 0)
+			      uint32_t lr_delta = 0, uint32_t post_insns = 0)
 	{
 		struct pt_track_request r;
 		memset(&r, 0, sizeof(r));
@@ -1508,6 +1517,7 @@ public:
 		r.va = va;
 		r.freg_mask = freg_mask;
 		r.lr_delta = lr_delta;
+		r.post_insns = post_insns;
 		memcpy(&r.freg_val64[0], &x, sizeof(x));
 		memcpy(&r.freg_val64[1], &y, sizeof(y));
 		memcpy(&r.freg_val64[2], &z, sizeof(z));
