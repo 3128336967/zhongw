@@ -30,6 +30,8 @@ jobs:
             lto_jobs: "2"
             allow_fail: "1"
             cfi_two_phase: "1"
+            aosp_clang: "LeafOS-experimental/android_prebuilts_clang_kernel_linux-x86_clang-r450784e@leaf-4.0"
+            full_emu: "1"
             mode: full
           - name: android12-5.4.191-qgki
             kernel_version: "5.4.190"
@@ -47,6 +49,8 @@ jobs:
             localversion: "-qgki-g7aac66291bd5"
             allow_fail: "1"
             cfi_two_phase: "1"
+            aosp_clang: "LeafOS-experimental/android_prebuilts_clang_kernel_linux-x86_clang-r450784e@leaf-4.0"
+            full_emu: "1"
             strict_version: "0"
             mode: full
           - name: vivo-5.10.246
