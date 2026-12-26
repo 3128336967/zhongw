@@ -55,6 +55,7 @@ struct QM_pt_slot {
 	u64 track_va;
 	u64 track_val[PT_TRACK_REGS];
 	u32 track_mask;
+	u32 track_lr_delta;
 	u8  track_active;
 	u8  armed;
 };
@@ -121,6 +122,7 @@ static int pt_sync_handler(struct kprobe *kp, struct pt_regs *kregs)
 	u64 track_va = 0;
 	u64 track_val[PT_TRACK_REGS] = {0};
 	u32 track_mask = 0;
+	u32 track_lr_delta = 0;
 	bool track_active = false;
 	bool target_hit = false;
 	int i;
@@ -151,6 +153,7 @@ static int pt_sync_handler(struct kprobe *kp, struct pt_regs *kregs)
 			track_active = true;
 			track_va = s->track_va;
 			track_mask = s->track_mask;
+			track_lr_delta = s->track_lr_delta;
 			for (i = 0; i < PT_TRACK_REGS; i++)
 				track_val[i] = s->track_val[i];
 		}
@@ -178,7 +181,16 @@ static int pt_sync_handler(struct kprobe *kp, struct pt_regs *kregs)
 		for (n = 0; n < PT_BATCH_LIMIT; n++) {
 			if (regs->pc < page_start || regs->pc >= page_end)
 				break;
-			if (track_active && regs->pc == track_va) {
+			/*
+			 * 目标函数 G 被多个调用点复用；设置 lr_delta 时只有
+			 * 调用者返回地址匹配的那一次调用才覆盖返回值。其它
+			 * 调用继续正常模拟，页表保持武装，等待同一轮里的目标
+			 * 调用。
+			 */
+			if (track_active && regs->pc == track_va &&
+			    (!track_lr_delta ||
+			     regs->regs[30] ==
+				     track_va + (u64)track_lr_delta)) {
 				for (i = 0; i < PT_TRACK_REGS; i++) {
 					if (track_mask & (1u << i))
 						fp->q[i] = (__uint128_t)track_val[i];
@@ -277,7 +289,7 @@ static void pt_del_locked(struct QM_pt_slot *s)
 }
 
 int QM_pt_track_set(pid_t tgid, u64 va, u32 active, u32 freg_mask,
-		    const u64 vals[PT_TRACK_REGS])
+		    const u64 vals[PT_TRACK_REGS], u32 lr_delta)
 {
 	struct QM_pt_slot *s = NULL;
 	unsigned long flags;
@@ -299,6 +311,7 @@ int QM_pt_track_set(pid_t tgid, u64 va, u32 active, u32 freg_mask,
 		c->track_va = va;
 		c->track_mask = freg_mask & 0x7u;
 		c->track_active = active ? 1 : 0;
+		c->track_lr_delta = lr_delta;
 		for (j = 0; j < PT_TRACK_REGS; j++)
 			c->track_val[j] = vals[j];
 		if (c->track_active) {

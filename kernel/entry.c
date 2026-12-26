@@ -578,7 +578,7 @@ static long dispatch_ioctl(unsigned int cmd, unsigned long arg)
 		if (copy_from_user(&r, (void __user *)arg, sizeof(r)) != 0)
 			return -EFAULT;
 		return QM_pt_track_set(r.tgid, r.va, r.active,
-				       r.freg_mask, r.freg_val64);
+				       r.freg_mask, r.freg_val64, r.lr_delta);
 	}
 	case OP_ETM_START: {
 		ETM_REQUEST q;

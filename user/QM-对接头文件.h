@@ -26,7 +26,7 @@
 #define QM_CHAN_FD         0x5745u
 #define QM_RT_FD_BASE      0x5A0u
 #define QM_RT_FD_PROBE     (QM_RT_FD_BASE + 0xFFu)
-#define QM_CHAN_INFO_MAGIC 0x514D0005u
+#define QM_CHAN_INFO_MAGIC 0x514D0006u
 
 struct QM_rt_hdr {
 	uint32_t pid;
@@ -1472,7 +1472,8 @@ public:
 		uint32_t active;
 		uint64_t va;
 		uint32_t freg_mask;
-		uint32_t pad;
+		/* 非0时只在 LR == va + lr_delta 的调用里写入追踪值；0=旧行为。 */
+		uint32_t lr_delta;
 		uint64_t freg_val64[3];
 	};
 
@@ -1496,19 +1497,26 @@ public:
 		(void)max;
 		return (int)xfer_impl(OP_PT_QUERY, (uintptr_t)out);
 	}
-	int pt_track_set(int32_t tgid, uint64_t va, uint32_t active,
-			 float x, float y, float z)
+	int pt_track_set_mask(int32_t tgid, uint64_t va, uint32_t active,
+			      uint32_t freg_mask, float x, float y, float z,
+			      uint32_t lr_delta = 0)
 	{
 		struct pt_track_request r;
 		memset(&r, 0, sizeof(r));
 		r.tgid = tgid;
 		r.active = active;
 		r.va = va;
-		r.freg_mask = 0x7u;
+		r.freg_mask = freg_mask;
+		r.lr_delta = lr_delta;
 		memcpy(&r.freg_val64[0], &x, sizeof(x));
 		memcpy(&r.freg_val64[1], &y, sizeof(y));
 		memcpy(&r.freg_val64[2], &z, sizeof(z));
 		return (int)xfer_impl(OP_PT_TRACK_SET, (uintptr_t)&r);
+	}
+	int pt_track_set(int32_t tgid, uint64_t va, uint32_t active,
+			 float x, float y, float z)
+	{
+		return pt_track_set_mask(tgid, va, active, 0x7u, x, y, z);
 	}
 
 	/* ---- ETMDBG ---- */
